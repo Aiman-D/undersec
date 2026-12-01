@@ -1,160 +1,115 @@
-import pytest
+"""Wire-protocol tests: the proxy forwards to a (fake) upstream PostgreSQL and drops blocked queries."""
+
 import asyncio
 import struct
-from tcp_proxy import PostgresProtocolParser, process_client
 
-class MockReader:
-    def __init__(self, data: bytes):
-        self.data = data
-        self.pos = 0
+import pytest
 
-    async def readexactly(self, n: int) -> bytes:
-        if self.pos + n > len(self.data):
-            raise asyncio.IncompleteReadError(self.data[self.pos:], n)
-        chunk = self.data[self.pos:self.pos+n]
-        self.pos += n
-        return chunk
+import tcp_proxy
 
-class MockWriter:
+
+def msg(t: bytes, body: bytes) -> bytes:
+    return t + struct.pack("!I", len(body) + 4) + body
+
+
+def startup(user: str = "alice") -> bytes:
+    params = b"user\x00" + user.encode() + b"\x00database\x00app\x00\x00"
+    return struct.pack("!II", len(params) + 8, tcp_proxy.PROTOCOL_V3) + params
+
+
+class FakePostgres:
+    """Minimal upstream: trusts any startup, answers every Query with SELECT 1."""
+
     def __init__(self):
-        self.buffer = bytearray()
-        self.closed = False
+        self.seen: list[tuple[bytes, str | None]] = []
+        self.users: list[str] = []
 
-    def get_extra_info(self, name):
-        return ("192.168.1.100", 54321)
+    async def handle(self, reader, writer):
+        _, raw = await tcp_proxy.read_startup(reader)
+        self.users.append(tcp_proxy.startup_user(raw))
+        writer.write(b"R" + struct.pack("!II", 8, 0) + b"Z\x00\x00\x00\x05I")
+        await writer.drain()
+        while True:
+            try:
+                t, m = await tcp_proxy.read_message(reader)
+            except asyncio.IncompleteReadError:
+                break
+            self.seen.append((t, tcp_proxy.extract_sql(t, m)))
+            if t == b"Q":
+                tag = b"SELECT 1\x00"
+                writer.write(b"C" + struct.pack("!I", len(tag) + 4) + tag + b"Z\x00\x00\x00\x05I")
+                await writer.drain()
+            if t == b"X":
+                break
+        writer.close()
 
-    def write(self, data):
-        self.buffer.extend(data)
 
-    async def drain(self):
-        pass
+@pytest.fixture
+async def proxy(monkeypatch):
+    upstream = FakePostgres()
+    up_srv = await asyncio.start_server(upstream.handle, "127.0.0.1", 0)
+    monkeypatch.setattr(tcp_proxy, "UPSTREAM_HOST", "127.0.0.1")
+    monkeypatch.setattr(tcp_proxy, "UPSTREAM_PORT", up_srv.sockets[0].getsockname()[1])
 
-    def close(self):
-        self.closed = True
+    async def no_report(*args, **kwargs):
+        return None
 
-    async def wait_closed(self):
-        self.closed = True
+    monkeypatch.setattr(tcp_proxy, "report", no_report)
+    px_srv = await asyncio.start_server(tcp_proxy.handle_client, "127.0.0.1", 0)
+    yield upstream, px_srv.sockets[0].getsockname()[1]
+    px_srv.close()
+    up_srv.close()
 
-@pytest.mark.asyncio
-async def test_read_startup_message_ssl():
-    # Length (4), Code for SSLRequest (80877102)
-    payload = struct.pack("!II", 8, 80877102)
-    reader = MockReader(payload)
-    
-    msg_type = await PostgresProtocolParser.read_startup_message(reader)
-    assert msg_type == "SSLRequest"
 
-@pytest.mark.asyncio
-async def test_read_startup_message_v3():
-    # Length (4), Code for V3 (196608)
-    payload = struct.pack("!II", 8, 196608)
-    reader = MockReader(payload)
-    
-    msg_type = await PostgresProtocolParser.read_startup_message(reader)
-    assert msg_type == "StartupMessage"
+async def connect(port: int):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    w.write(struct.pack("!II", 8, tcp_proxy.SSL_REQUEST))
+    await w.drain()
+    assert await r.readexactly(1) == b"N"
+    w.write(startup())
+    await w.drain()
+    assert (await r.readexactly(15))[:1] == b"R"  # AuthenticationOk + ReadyForQuery relayed from upstream
+    return r, w
 
-@pytest.mark.asyncio
-async def test_read_query_message():
-    query_str = "SELECT 1;"
-    query_bytes = query_str.encode('utf-8') + b'\x00'
-    length = len(query_bytes) + 4
-    
-    # 'Q' (1), Length (4), Query String (N)
-    payload = b'Q' + struct.pack("!I", length) + query_bytes
-    reader = MockReader(payload)
-    
-    query, msg_type = await PostgresProtocolParser.read_query_message(reader)
-    assert msg_type == b'Q'
-    assert query == "SELECT 1;"
 
-@pytest.mark.asyncio
-async def test_tcp_proxy_drops_sqli_socket():
-    # 1. Startup message (V3)
-    startup = struct.pack("!II", 8, 196608)
-    
-    # 2. Malicious DROP query
-    sqli = "DROP TABLE users;"
-    sqli_bytes = sqli.encode('utf-8') + b'\x00'
-    q_msg = b'Q' + struct.pack("!I", len(sqli_bytes) + 4) + sqli_bytes
-    
-    reader = MockReader(startup + q_msg)
-    writer = MockWriter()
-    
-    await process_client(reader, writer)
-    
-    # Verify socket was closed after blocking SQLi
-    assert writer.closed is True
-    # Verify error packet b'E' was written to client before drop
-    assert b'E' in writer.buffer
-    assert b'FATAL: Security Policy Violation' in writer.buffer
+def test_extract_sql_simple_and_extended():
+    assert tcp_proxy.extract_sql(b"Q", msg(b"Q", b"SELECT 1\x00")) == "SELECT 1"
+    assert tcp_proxy.extract_sql(b"P", msg(b"P", b"stmt1\x00SELECT $1\x00\x00\x00")) == "SELECT $1"
+    assert tcp_proxy.extract_sql(b"S", msg(b"S", b"")) is None
 
-@pytest.mark.asyncio
-async def test_tcp_proxy_allowed_query_exact_protocol_bytes():
-    # 1. Startup message (V3)
-    startup = struct.pack("!II", 8, 196608)
-    
-    # 2. Legitimate query
-    query = "SELECT 1;"
-    q_bytes = query.encode('utf-8') + b'\x00'
-    q_msg = b'Q' + struct.pack("!I", len(q_bytes) + 4) + q_bytes
-    
-    reader = MockReader(startup + q_msg)
-    writer = MockWriter()
-    
-    await process_client(reader, writer)
-    
-    # Expected PostgreSQL v3 byte sequence:
-    # 1. AuthOk: 'R' (1) + length (4) + 0 (4) = 9 bytes
-    # 2. ReadyForQuery: 'Z' (1) + length (4) + 'I' (1) = 6 bytes
-    # 3. CommandComplete: 'C' (1) + length (4) + 'SELECT 1\x00' (9) = 14 bytes
-    # 4. ReadyForQuery: 'Z' (1) + length (4) + 'I' (1) = 6 bytes
-    # Total = 35 bytes
-    expected_auth = b'R\x00\x00\x00\x08\x00\x00\x00\x00'
-    expected_rfq = b'Z\x00\x00\x00\x05I'
-    expected_cc = b'C\x00\x00\x00\rSELECT 1\x00'
-    expected_stream = expected_auth + expected_rfq + expected_cc + expected_rfq
-    
-    assert bytes(writer.buffer) == expected_stream
-    assert writer.closed is True
 
-@pytest.mark.asyncio
-async def test_tcp_proxy_clean_terminate_message():
-    startup = struct.pack("!II", 8, 196608)
-    # Terminate ('X') message
-    terminate_msg = b'X\x00\x00\x00\x04'
-    
-    reader = MockReader(startup + terminate_msg)
-    writer = MockWriter()
-    
-    await process_client(reader, writer)
-    
-    # Only handshake responses should have been written, no error or extra ReadyForQuery
-    assert writer.closed is True
-    assert writer.buffer == b'R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I'
+async def test_allowed_query_is_forwarded_and_answered_by_upstream(proxy):
+    upstream, port = proxy
+    r, w = await connect(port)
+    w.write(msg(b"Q", b"SELECT id FROM vehicles WHERE id = 7\x00"))
+    await w.drain()
+    reply = await r.readexactly(20)
+    assert reply.startswith(b"C") and b"SELECT 1" in reply
+    w.write(msg(b"X", b""))
+    await w.drain()
+    await asyncio.sleep(0.05)
+    assert upstream.users == ["alice"]
+    assert (b"Q", "SELECT id FROM vehicles WHERE id = 7") in upstream.seen
 
-@pytest.mark.asyncio
-async def test_tcp_proxy_multi_query_session():
-    startup = struct.pack("!II", 8, 196608)
-    
-    # First query
-    q1 = "SELECT id, model FROM vehicles;"
-    q1_b = q1.encode('utf-8') + b'\x00'
-    q1_msg = b'Q' + struct.pack("!I", len(q1_b) + 4) + q1_b
-    
-    # Second query
-    q2 = "UPDATE displays SET status = 'HEALTHY';"
-    q2_b = q2.encode('utf-8') + b'\x00'
-    q2_msg = b'Q' + struct.pack("!I", len(q2_b) + 4) + q2_b
-    
-    # Followed by Terminate
-    term = b'X\x00\x00\x00\x04'
-    
-    reader = MockReader(startup + q1_msg + q2_msg + term)
-    writer = MockWriter()
-    
-    await process_client(reader, writer)
-    
-    assert writer.closed is True
-    assert b'C\x00\x00\x00\rSELECT 1\x00' in writer.buffer
-    assert b'C\x00\x00\x00\rUPDATE 1\x00' in writer.buffer
 
+async def test_blocked_query_never_reaches_upstream(proxy):
+    upstream, port = proxy
+    r, w = await connect(port)
+    w.write(msg(b"Q", b"SELECT * FROM users WHERE id = 1 OR 1=1\x00"))
+    await w.drain()
+    reply = await r.read(1000)
+    assert reply[:1] == b"E" and b"UnderSec blocked" in reply
+    assert await r.read(10) == b""  # socket dropped
+    await asyncio.sleep(0.05)
+    assert all("1=1" not in (sql or "") for _, sql in upstream.seen)
+
+
+async def test_extended_protocol_parse_is_inspected(proxy):
+    upstream, port = proxy
+    r, w = await connect(port)
+    w.write(msg(b"P", b"\x00SELECT * FROM t; DROP TABLE orders\x00\x00\x00"))
+    await w.drain()
+    reply = await r.read(1000)
+    assert reply[:1] == b"E"
+    await asyncio.sleep(0.05)
+    assert upstream.seen == []

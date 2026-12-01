@@ -4,13 +4,11 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from typing import Optional, List
 import time
-import random
 import requests
 
 from app.db.database import get_db, SessionLocal
 from app.db.models import QueryLog, Alert, SystemSettings
-from app.core.feature_extractor import extract_features, features_to_vector
-from app.ml.predictor import predict_query_risk
+from app.core.sql_guard import DEFAULT_THRESHOLD, inspect_query
 from app.genai.explainer import generate_explanation, summarize_incidents_with_ollama, OLLAMA_URL, MODEL_NAME
 from app.ml.showroom_telemetry import get_showroom_fleet_telemetry
 from app.ml.cctv_engine import analyze_cctv_frame
@@ -42,131 +40,72 @@ class QueryRequest(BaseModel):
 class ProxyLogRequest(BaseModel):
     query: str
     user: str
-    q_type: str
-    score: float
-    status: str
-    level: str
-    execution_time_ms: float
-    features: dict
-    is_hardcoded: bool
+    verdict: dict
 
 class IncidentSummarizeRequest(BaseModel):
     incidents: Optional[List[dict]] = None
 
 # Background task for GenAI query explanation
-def process_alert_background(query: str, fuzzed_score: float, user: str, features: dict, is_hardcoded: bool, log_entry_id: int, final_level: str):
+def process_alert_background(query: str, verdict: dict, user: str, log_entry_id: int):
     db = SessionLocal()
     try:
-        ai_explanation = generate_explanation(
-            query=query,
-            score=fuzzed_score,
-            user=user,
-            features=features
-        )
-        if is_hardcoded:
-            ai_explanation = f"[Policy Override] {ai_explanation}"
-
-        alert = Alert(
-            query_id=log_entry_id,
-            risk_level=final_level,
-            explanation=ai_explanation
-        )
-        db.add(alert)
+        explanation = generate_explanation(query=query, score=verdict["score"], user=user, features=verdict["features"])
+        if verdict.get("findings"):
+            rules = "; ".join(f"{f['rule']} ({f['severity']}): {f['detail']}" for f in verdict["findings"])
+            explanation = f"{explanation}\nDPI findings: {rules}"
+        db.add(Alert(query_id=log_entry_id, risk_level=verdict["level"], explanation=explanation))
         db.commit()
     finally:
         db.close()
 
+
+def save_query_log(db: Session, query: str, user: str, verdict: dict, source: str) -> int:
+    log_entry = QueryLog(
+        query_text=query,
+        db_user=user,
+        query_type=verdict["q_type"],
+        anomaly_score=verdict["score"],
+        status=verdict["status"],
+        execution_time=verdict["inspection_ms"],
+        decided_by=verdict["decided_by"],
+        findings=",".join(f["rule"] for f in verdict.get("findings", [])),
+        source=source,
+    )
+    db.add(log_entry)
+    db.commit()
+    db.refresh(log_entry)
+    return log_entry.id
+
+
 @router.post("/query")
 async def process_query(req: QueryRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    start_time = time.time()
-    q_upper = req.query.upper()
-    
-    threshold = await run_in_threadpool(get_setting, db, "ml_block_threshold", -0.05)
-    
-    estimated_rows = 10000 if any(kw in q_upper for kw in ["DROP", "DELETE", "TRUNCATE", "ALTER"]) else 1
-    
-    features = await run_in_threadpool(extract_features, req.query, req.user, 14, estimated_rows)
-    feature_vector = await run_in_threadpool(features_to_vector, features)
-    ml_result = await run_in_threadpool(predict_query_risk, feature_vector, threshold)
-    
-    fuzzed_score = round(ml_result["score"] + random.uniform(-0.005, 0.005), 4)
-    
-    final_status = ml_result["status"]
-    final_level = ml_result["level"]
-    is_hardcoded = False
+    """Inspect a SQL query with the same engine the TCP proxy uses (Isolation Forest + AST DPI)."""
+    threshold = await run_in_threadpool(get_setting, db, "ml_block_threshold", DEFAULT_THRESHOLD)
+    verdict = (await run_in_threadpool(inspect_query, req.query, req.user, threshold)).to_dict()
+    log_id = await run_in_threadpool(save_query_log, db, req.query, req.user, verdict, "api")
 
-    if features.get("schema_change", 0) > 0 or any(kw in q_upper for kw in ["DROP", "TRUNCATE", "ALTER"]):
-        final_status = "BLOCKED"
-        final_level = "HIGH RISK"
-        is_hardcoded = True
-    elif "UNION" in q_upper or "1=1" in q_upper or "--" in q_upper:
-        final_status = "BLOCKED"
-        final_level = "HIGH RISK"
-        is_hardcoded = True
-    elif q_upper.count(" OR ") >= 2 or q_upper.count("SELECT") > 1:
-        if final_status != "BLOCKED":
-            final_status = "FLAGGED"
-            final_level = "MEDIUM RISK"
-            is_hardcoded = True
-            
-    q_type = q_upper.split()[0] if q_upper else "UNKNOWN"
-    execution_time = round((time.time() - start_time) * 1000, 2)
-    
-    def save_log():
-        log_entry = QueryLog(
-            query_text=req.query,
-            db_user=req.user,
-            query_type=q_type,
-            anomaly_score=fuzzed_score,
-            status=final_status,
-            execution_time=execution_time
-        )
-        db.add(log_entry)
-        db.commit()
-        db.refresh(log_entry)
-        return log_entry.id
-        
-    log_id = await run_in_threadpool(save_log)
-    
-    if final_status in ["BLOCKED", "FLAGGED"]:
-        background_tasks.add_task(
-            process_alert_background,
-            req.query, fuzzed_score, req.user, features, is_hardcoded, log_id, final_level
-        )
+    if verdict["status"] in ("BLOCKED", "FLAGGED"):
+        background_tasks.add_task(process_alert_background, req.query, verdict, req.user, log_id)
 
     return {
         "id": log_id,
-        "status": final_status,
-        "risk_level": final_level,
-        "score": fuzzed_score,
-        "execution_time_ms": execution_time,
-        "hardcoded_catch": is_hardcoded
+        "status": verdict["status"],
+        "risk_level": verdict["level"],
+        "score": verdict["score"],
+        "ml_status": verdict["ml_status"],
+        "decided_by": verdict["decided_by"],
+        "findings": verdict["findings"],
+        "execution_time_ms": verdict["inspection_ms"],
     }
+
 
 @router.post("/log_proxy_query")
 async def log_proxy_query(req: ProxyLogRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    def save_log():
-        log_entry = QueryLog(
-            query_text=req.query,
-            db_user=req.user,
-            query_type=req.q_type,
-            anomaly_score=req.score,
-            status=req.status,
-            execution_time=req.execution_time_ms
-        )
-        db.add(log_entry)
-        db.commit()
-        db.refresh(log_entry)
-        return log_entry.id
-        
-    log_id = await run_in_threadpool(save_log)
-    
-    if req.status in ["BLOCKED", "FLAGGED"]:
-        background_tasks.add_task(
-            process_alert_background,
-            req.query, req.score, req.user, req.features, req.is_hardcoded, log_id, req.level
-        )
-        
+    """Called by the TCP proxy (fire-and-forget) after it has already allowed or dropped a query."""
+    verdict = req.verdict
+    log_id = await run_in_threadpool(save_query_log, db, req.query, req.user, verdict, "proxy")
+    if verdict["status"] in ("BLOCKED", "FLAGGED"):
+        background_tasks.add_task(process_alert_background, req.query, verdict, req.user, log_id)
     return {"status": "logged", "id": log_id}
 
 @router.get("/activity")

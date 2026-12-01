@@ -15,8 +15,16 @@ engine = create_engine(DATABASE_URL, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def init_db():
-    """Creates all tables if they don't exist."""
+    """Creates all tables if they don't exist and adds columns introduced after the first release."""
+    from sqlalchemy import inspect, text
+
     Base.metadata.create_all(bind=engine)
+    existing = {c["name"] for c in inspect(engine).get_columns("query_logs")}
+    added = {"decided_by": "VARCHAR DEFAULT 'none'", "findings": "VARCHAR DEFAULT ''", "source": "VARCHAR DEFAULT 'api'"}
+    with engine.begin() as conn:
+        for name, ddl in added.items():
+            if name not in existing:
+                conn.execute(text(f"ALTER TABLE query_logs ADD COLUMN {name} {ddl}"))
 
 def get_db():
     """Dependency to get the database session."""

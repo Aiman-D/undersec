@@ -1,203 +1,181 @@
+"""UnderSec PostgreSQL v3 wire-protocol proxy.
+
+Sits between an application and a real PostgreSQL server:
+
+    app ──► UnderSec proxy (:6432) ──► PostgreSQL (UPSTREAM_HOST:UPSTREAM_PORT)
+
+Every client→server message is framed and passed through unchanged, except
+simple-protocol ``Query`` ('Q') and extended-protocol ``Parse`` ('P') messages,
+whose SQL is inspected by ``app.core.sql_guard`` (Isolation Forest + AST DPI)
+before it is forwarded. A BLOCKED query never reaches the database: the proxy
+sends the client a FATAL ErrorResponse and drops both sockets. Server→client
+traffic is relayed byte-for-byte, so authentication (md5 / SCRAM), result sets
+and errors all behave exactly as with a direct connection.
+
+    UPSTREAM_HOST=localhost UPSTREAM_PORT=5432 PROXY_PORT=6432 python tcp_proxy.py
+    psql "host=localhost port=6432 user=app dbname=app sslmode=disable"
+
+TLS between client and proxy is not supported (the proxy answers SSLRequest with 'N').
+"""
+
+from __future__ import annotations
+
 import asyncio
+import logging
+import os
 import struct
-import time
+
 import httpx
-import traceback
-import random
 
-from app.core.feature_extractor import extract_features, features_to_vector
-from app.ml.predictor import predict_query_risk
+from app.core.sql_guard import DEFAULT_THRESHOLD, inspect_query
 
-API_URL = "http://localhost:8000/api/log_proxy_query"
+log = logging.getLogger("undersec.proxy")
 
-class PostgresProtocolParser:
-    """A minimal parser for the PostgreSQL v3 Wire Protocol."""
-    
-    @staticmethod
-    async def read_startup_message(reader):
-        """Reads the initial StartupMessage sent by a Postgres client."""
-        try:
-            length_bytes = await reader.readexactly(4)
-            length = struct.unpack("!I", length_bytes)[0]
-            payload = await reader.readexactly(length - 4)
-            version = struct.unpack("!I", payload[:4])[0]
-            
-            if version == 80877102:
-                return "SSLRequest"
-            elif version == 196608:
-                return "StartupMessage"
-            return "Unknown"
-        except asyncio.IncompleteReadError:
-            return None
+UPSTREAM_HOST = os.getenv("UPSTREAM_HOST", "localhost")
+UPSTREAM_PORT = int(os.getenv("UPSTREAM_PORT", "5432"))
+PROXY_HOST = os.getenv("PROXY_HOST", "0.0.0.0")
+PROXY_PORT = int(os.getenv("PROXY_PORT", "6432"))
+BLOCK_THRESHOLD = float(os.getenv("ML_BLOCK_THRESHOLD", str(DEFAULT_THRESHOLD)))
+API_URL = os.getenv("UNDERSEC_API", "http://localhost:8000") + "/api/log_proxy_query"
 
-    @staticmethod
-    async def read_query_message(reader):
-        """Reads a message from client. Supports Query ('Q'), Terminate ('X'), etc."""
-        try:
-            msg_type = await reader.readexactly(1)
-            if msg_type == b'X':
-                # Terminate message has a 4-byte length header (value 4)
-                try:
-                    await reader.readexactly(4)
-                except asyncio.IncompleteReadError:
-                    pass
-                return None, b'X'
-            
-            length_bytes = await reader.readexactly(4)
-            length = struct.unpack("!I", length_bytes)[0]
-            payload = await reader.readexactly(max(0, length - 4))
-            
-            if msg_type == b'Q':
-                query_string = payload[:-1].decode('utf-8', errors='ignore') if payload else ""
-                return query_string, b'Q'
-            return None, msg_type
-        except asyncio.IncompleteReadError:
-            return None, None
+SSL_REQUEST = 80877103
+GSSENC_REQUEST = 80877104
+CANCEL_REQUEST = 80877102
+PROTOCOL_V3 = 196608
 
-async def send_log_to_backend(payload: dict):
-    """Fire-and-forget logging to the backend."""
+
+# ----------------------------------------------------------------- framing
+
+
+async def read_startup(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+    """Read an untyped startup-phase packet. Returns (code, raw bytes incl. length)."""
+    head = await reader.readexactly(8)
+    length, code = struct.unpack("!II", head)
+    rest = await reader.readexactly(length - 8)
+    return code, head + rest
+
+
+async def read_message(reader: asyncio.StreamReader) -> tuple[bytes, bytes]:
+    """Read one typed protocol message. Returns (type byte, raw bytes incl. header)."""
+    head = await reader.readexactly(5)
+    msg_type = head[:1]
+    (length,) = struct.unpack("!I", head[1:])
+    body = await reader.readexactly(length - 4)
+    return msg_type, head + body
+
+
+def extract_sql(msg_type: bytes, raw: bytes) -> str | None:
+    body = raw[5:]
+    if msg_type == b"Q":  # Query: String sql
+        return body.rstrip(b"\x00").decode("utf-8", errors="replace")
+    if msg_type == b"P":  # Parse: String name, String sql, Int16 nparams, ...
+        _, _, rest = body.partition(b"\x00")
+        sql, _, _ = rest.partition(b"\x00")
+        return sql.decode("utf-8", errors="replace")
+    return None
+
+
+def startup_user(raw: bytes) -> str:
+    """Pull the 'user' parameter out of a StartupMessage."""
+    parts = raw[8:].split(b"\x00")
+    for key, value in zip(parts[::2], parts[1::2], strict=False):
+        if key == b"user":
+            return value.decode(errors="replace")
+    return "unknown"
+
+
+def error_response(message: str, code: str = "42501") -> bytes:
+    fields = b"SFATAL\x00VFATAL\x00C" + code.encode() + b"\x00M" + message.encode() + b"\x00\x00"
+    return b"E" + struct.pack("!I", len(fields) + 4) + fields
+
+
+# ------------------------------------------------------------------ relay
+
+
+async def report(query: str, user: str, verdict: dict) -> None:
     try:
-        async with httpx.AsyncClient() as client:
-            await client.post(API_URL, json=payload, timeout=2.0)
-    except Exception as e:
-        print(f"[Proxy] Warning: Failed to send log to backend: {e}")
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            await client.post(API_URL, json={"query": query, "user": user, "verdict": verdict})
+    except Exception as e:  # logging must never break the data path
+        log.debug("could not report to API: %s", e)
 
-async def process_client(reader, writer):
-    addr = writer.get_extra_info('peername')
-    user_ip = addr[0] if addr else "127.0.0.1"
-    print(f"[Proxy] Connection accepted from Postgres Client at {addr}")
-    
+
+async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
-        # 1. Handle Startup Handshake
-        msg_type = await PostgresProtocolParser.read_startup_message(reader)
-        
-        if msg_type == "SSLRequest":
-            writer.write(b'N')
+        while data := await reader.read(65536):
+            writer.write(data)
             await writer.drain()
-            msg_type = await PostgresProtocolParser.read_startup_message(reader)
-            
-        if msg_type == "StartupMessage":
-            # AuthenticationOk: Byte1('R') + Int32(8) + Int32(0)
-            writer.write(b'R' + struct.pack("!ii", 8, 0))
-            # ReadyForQuery: Byte1('Z') + Int32(5) + Byte1('I')
-            writer.write(b'Z\x00\x00\x00\x05I')
-            await writer.drain()
-        else:
-            print(f"[Proxy] Invalid Startup Message from {addr}")
-            writer.close()
-            return
-            
-        print(f"[Proxy] Handshake complete for {addr}. Listening for queries...")
-        
-        # 2. Intercept Queries
-        while True:
-            query, packet_type = await PostgresProtocolParser.read_query_message(reader)
-            if not packet_type or packet_type == b'X':
-                # Client disconnected or sent Terminate ('X')
-                print(f"[Proxy] Client {addr} disconnected cleanly.")
-                break 
-                
-            if packet_type != b'Q':
-                # Return ReadyForQuery for non-query commands (e.g. Sync)
-                writer.write(b'Z\x00\x00\x00\x05I')
-                await writer.drain()
-                continue
-                
-            if not query:
-                continue
-                
-            print(f"[Proxy] Intercepted Query: {query}")
-            start_time = time.time()
-            
-            q_upper = query.upper()
-            
-            estimated_rows = 10000 if any(kw in q_upper for kw in ["DROP", "DELETE", "TRUNCATE", "ALTER"]) else 1
-            features = extract_features(query, user_ip, 14, estimated_rows)
-            feature_vector = features_to_vector(features)
-            
-            # Predict risk inline!
-            ml_result = predict_query_risk(feature_vector, -0.05)
-            fuzzed_score = round(ml_result["score"] + random.uniform(-0.005, 0.005), 4)
-            
-            final_status = ml_result["status"]
-            final_level = ml_result["level"]
-            is_hardcoded = False
-
-            if features.get("schema_change", 0) > 0 or any(kw in q_upper for kw in ["DROP", "TRUNCATE", "ALTER"]):
-                final_status = "BLOCKED"
-                final_level = "HIGH RISK"
-                is_hardcoded = True
-            elif "UNION" in q_upper or "1=1" in q_upper or "--" in q_upper:
-                final_status = "BLOCKED"
-                final_level = "HIGH RISK"
-                is_hardcoded = True
-            elif q_upper.count(" OR ") >= 2 or q_upper.count("SELECT") > 1:
-                if final_status != "BLOCKED":
-                    final_status = "FLAGGED"
-                    final_level = "MEDIUM RISK"
-                    is_hardcoded = True
-                    
-            execution_time = round((time.time() - start_time) * 1000, 2)
-            q_type = q_upper.split()[0] if q_upper else "UNKNOWN"
-            
-            # Asynchronously send log to backend (fire-and-forget)
-            log_payload = {
-                "query": query,
-                "user": user_ip,
-                "q_type": q_type,
-                "score": fuzzed_score,
-                "status": final_status,
-                "level": final_level,
-                "execution_time_ms": execution_time,
-                "features": features,
-                "is_hardcoded": is_hardcoded
-            }
-            asyncio.create_task(send_log_to_backend(log_payload))
-
-            if final_status == "BLOCKED":
-                print(f"[Proxy] BLOCKED query from {addr}. Dropping connection.")
-                err_msg = b"FATAL: Security Policy Violation. Connection Dropped by Undersec ML Engine."
-                err_payload = b'SFATAL\x00CXX000\x00M' + err_msg + b'\x00\x00'
-                writer.write(b'E' + struct.pack("!i", len(err_payload) + 4) + err_payload)
-                await writer.drain()
-                break # Forcefully kill socket
-            else:
-                print(f"[Proxy] ALLOWED query from {addr}.")
-                first_word = q_type.upper() if q_type else "SELECT"
-                if first_word in ["INSERT", "UPDATE", "DELETE"]:
-                    tag = f"{first_word} 1\x00".encode('utf-8')
-                else:
-                    tag = b"SELECT 1\x00"
-                writer.write(b'C' + struct.pack("!i", len(tag) + 4) + tag)
-                writer.write(b'Z\x00\x00\x00\x05I')
-                await writer.drain()
-                
-    except Exception as e:
-        print(f"[Proxy] Error handling {addr}: {e}")
-        traceback.print_exc()
+    except (ConnectionError, asyncio.IncompleteReadError):
+        pass
     finally:
-        print(f"[Proxy] Socket closed for {addr}")
         writer.close()
-        await writer.wait_closed()
 
-async def main():
-    port = 5432
+
+async def handle_client(c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter) -> None:
+    peer = c_writer.get_extra_info("peername")
+    client_ip = peer[0] if peer else "?"
+    u_writer = None
     try:
-        server = await asyncio.start_server(process_client, '0.0.0.0', port)
-    except OSError:
-        port = 9000
-        server = await asyncio.start_server(process_client, '0.0.0.0', port)
-        
-    print(f"=========================================")
-    print(f"[Proxy] PostgreSQL Deep Packet Inspection Proxy")
-    print(f"[Proxy] Listening on 0.0.0.0:{port}")
-    print(f"=========================================")
-    
+        code, raw = await read_startup(c_reader)
+        while code in (SSL_REQUEST, GSSENC_REQUEST):
+            c_writer.write(b"N")  # no TLS/GSS on the client leg
+            await c_writer.drain()
+            code, raw = await read_startup(c_reader)
+
+        u_reader, u_writer = await asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT)
+        u_writer.write(raw)
+        await u_writer.drain()
+
+        if code == CANCEL_REQUEST or code != PROTOCOL_V3:
+            await pipe(u_reader, c_writer)
+            return
+
+        db_user = startup_user(raw)
+        identity = f"{db_user}@{client_ip}"
+        downstream = asyncio.create_task(pipe(u_reader, c_writer))
+
+        while True:
+            msg_type, msg = await read_message(c_reader)
+            sql = extract_sql(msg_type, msg)
+
+            if sql and sql.strip():
+                verdict = inspect_query(sql, identity, BLOCK_THRESHOLD).to_dict()
+                asyncio.create_task(report(sql, identity, verdict))
+                if verdict["status"] == "BLOCKED":
+                    rules = ", ".join(f["rule"] for f in verdict["findings"]) or "anomaly score"
+                    log.warning("BLOCKED %s: %s (%s, score=%s)", identity, sql[:200], rules, verdict["score"])
+                    downstream.cancel()
+                    c_writer.write(error_response(f"UnderSec blocked this query ({rules})."))
+                    await c_writer.drain()
+                    return
+                log.info("%s %s: %s", verdict["status"], identity, sql[:120])
+
+            u_writer.write(msg)
+            await u_writer.drain()
+            if msg_type == b"X":  # Terminate
+                break
+        await downstream
+    except (asyncio.IncompleteReadError, ConnectionError):
+        pass
+    except OSError as e:
+        log.error("upstream %s:%s unreachable: %s", UPSTREAM_HOST, UPSTREAM_PORT, e)
+        c_writer.write(error_response("UnderSec proxy cannot reach the database.", code="08006"))
+    finally:
+        for w in (c_writer, u_writer):
+            if w is not None:
+                w.close()
+
+
+async def main() -> None:
+    server = await asyncio.start_server(handle_client, PROXY_HOST, PROXY_PORT)
+    log.info("UnderSec proxy listening on %s:%s -> %s:%s", PROXY_HOST, PROXY_PORT, UPSTREAM_HOST, UPSTREAM_PORT)
     async with server:
         await server.serve_forever()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [proxy] %(message)s")
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n[Proxy] Shutting down.")
+        pass

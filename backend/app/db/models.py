@@ -17,6 +17,9 @@ class QueryLog(Base):
     execution_time = Column(Float, default=0.0)
     anomaly_score = Column(Float)
     status = Column(String) # ALLOWED, FLAGGED, BLOCKED
+    decided_by = Column(String, default="none")  # isolation_forest | dpi | both | none
+    findings = Column(String, default="")  # comma-separated DPI rule ids
+    source = Column(String, default="api")  # api | proxy
 
 class Alert(Base):
     __tablename__ = "alerts"
