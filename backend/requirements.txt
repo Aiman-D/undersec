@@ -15,4 +15,4 @@ joblib
 sqlparse
 pytest
 pytest-asyncio
-httpx
+httpx<0.28  # starlette TestClient in fastapi 0.104 needs the pre-0.28 API
