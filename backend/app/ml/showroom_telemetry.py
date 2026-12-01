@@ -1,269 +1,212 @@
+"""Showroom display telemetry: ingestion, health rules and per-device anomaly scoring.
+
+Each kiosk PC runs ``agents/kiosk_agent.py``, which reads real hardware metrics
+(psutil, ``nvidia-smi``, and optional app-reported FPS / touch latency) and POSTs them
+to ``/health/showroom/telemetry/{device_id}``. Nothing here is generated.
+
+Status per device:
+  * OFFLINE  – no report for ``OFFLINE_AFTER_S``
+  * CRITICAL – hard limits (GPU ≥ 88 °C, video signal lost, chassis tamper switch open)
+  * WARNING  – soft limits (GPU ≥ 78 °C, touch latency ≥ 35 ms, FPS < 60 % of target,
+               CPU or memory ≥ 90 %) or a statistical anomaly (|z| ≥ 3 vs the device's own history)
+  * HEALTHY  – otherwise
+
+``anomaly_score`` (0-100) is the largest absolute z-score of any metric against that
+device's rolling baseline, scaled ×20 and capped at 100.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import statistics
+import threading
 import time
-import random
-import numpy as np
+from collections import deque
 
-SHOWROOM_DISPLAYS = [
-    {
-        "id": "PAN-CFG-01",
-        "name": "Main Pavilion - 8K Ultra-Wall Configurator",
-        "model": "Panasonic TH-98CQE2U Pro 4K/8K Display",
-        "location": "Zone 1 - Main Showroom Pavilion",
-        "vehicle_model": "Panasonic-Lexus Concept Sport EV",
-        "resolution": "7680x4320 @ 60Hz",
-        "gpu_model": "NVIDIA RTX 4090 Workstation",
-        "baseline_fps": 60.0,
-        "baseline_gpu_temp": 64.0,
-        "baseline_panel_temp": 42.0,
-        "baseline_touch_latency": 11.0,
-        "backlight_hours": 3420,
-    },
-    {
-        "id": "PAN-CFG-02",
-        "name": "EV Studio - 4K Interactive Touch Pod",
-        "model": "Panasonic TH-65SQE2W High-Brightness Touch",
-        "location": "Zone 3 - EV Studio West",
-        "vehicle_model": "Lexus RZ 450e All-Electric SUV",
-        "resolution": "3840x2160 @ 60Hz",
-        "gpu_model": "NVIDIA RTX 4080 Super",
-        "baseline_fps": 60.0,
-        "baseline_gpu_temp": 59.0,
-        "baseline_panel_temp": 39.5,
-        "baseline_touch_latency": 13.5,
-        "backlight_hours": 1890,
-    },
-    {
-        "id": "PAN-CFG-03",
-        "name": "VIP Bespoke Lounge - Dual Curved OLED Kiosk",
-        "model": "Panasonic TX-65MZ2000 Pro Master OLED",
-        "location": "VIP Executive Suite",
-        "vehicle_model": "Toyota Crown Signia Bespoke Edition",
-        "resolution": "3840x2160 @ 120Hz",
-        "gpu_model": "Dual NVIDIA RTX 4090 NVLink",
-        "baseline_fps": 120.0,
-        "baseline_gpu_temp": 67.5,
-        "baseline_panel_temp": 44.0,
-        "baseline_touch_latency": 8.2,
-        "backlight_hours": 940,
-    },
-    {
-        "id": "PAN-CFG-04",
-        "name": "Materials & Trim Table - Multi-touch Surface",
-        "model": "Panasonic Touch-Station Pro Interactive Surface",
-        "location": "Design & Material Studio",
-        "vehicle_model": "Interior Cockpit & Leather Finishes",
-        "resolution": "3840x2160 @ 60Hz",
-        "gpu_model": "NVIDIA RTX 3080 Ti",
-        "baseline_fps": 60.0,
-        "baseline_gpu_temp": 56.0,
-        "baseline_panel_temp": 38.0,
-        "baseline_touch_latency": 14.0,
-        "backlight_hours": 4210,
-    },
-    {
-        "id": "PAN-CFG-05",
-        "name": "Entrance Foyer - Wayfinding & Portfolio Station",
-        "model": "Panasonic TH-55SQ2H Commercial Signage",
-        "location": "Showroom Welcome Lobby",
-        "vehicle_model": "Full Panasonic Automotive Showroom Lineup",
-        "resolution": "3840x2160 @ 60Hz",
-        "gpu_model": "Intel Core i9 / Iris Xe Embedded Pro",
-        "baseline_fps": 60.0,
-        "baseline_gpu_temp": 51.0,
-        "baseline_panel_temp": 36.5,
-        "baseline_touch_latency": 17.5,
-        "backlight_hours": 5120,
-    }
-]
+OFFLINE_AFTER_S = float(os.getenv("TELEMETRY_OFFLINE_AFTER_S", "30"))
+HISTORY_POINTS = 120
+BASELINE_MIN = 10
+DEVICES_FILE = os.getenv("SHOWROOM_DEVICES_FILE", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "showroom_devices.json"))
 
-# In-memory fault injections and historical buffers
-_active_faults = {}
-_history_buffers = {d["id"]: [] for d in SHOWROOM_DISPLAYS}
-MAX_HISTORY_POINTS = 30
+NUMERIC_METRICS = ("fps", "gpu_temp_c", "gpu_util_pct", "vram_usage_pct", "cpu_pct", "mem_pct", "cpu_temp_c", "touch_latency_ms", "panel_temp_c")
 
-def inject_display_fault(display_id: str, fault_type: str, duration_seconds: float = 30.0):
-    """
-    Injects a real-time hardware telemetry fault into a vehicle configurator display.
-    fault_type: 'gpu_thermal', 'touch_lag', 'chassis_tamper', 'frame_drop', 'signal_loss'
-    """
-    _active_faults[display_id] = {
-        "fault_type": fault_type,
-        "expires_at": time.time() + duration_seconds,
-        "started_at": time.time()
-    }
-    return {
-        "status": "fault_injected",
-        "display_id": display_id,
-        "fault_type": fault_type,
-        "duration_seconds": duration_seconds
-    }
+DIAGNOSTIC_KEYS = (
+    "fps",
+    "target_fps",
+    "frame_time_ms",
+    "gpu_temp_c",
+    "gpu_util_pct",
+    "vram_usage_pct",
+    "cpu_pct",
+    "mem_pct",
+    "disk_pct",
+    "cpu_temp_c",
+    "panel_temp_c",
+    "touch_latency_ms",
+    "touch_points_active",
+    "signal_lock",
+    "chassis_tamper",
+    "uptime_s",
+)
 
-def clear_display_fault(display_id: str):
-    _active_faults.pop(display_id, None)
-    return {"status": "fault_cleared", "display_id": display_id}
 
-def clear_all_display_faults():
-    _active_faults.clear()
-    return {"status": "all_faults_cleared"}
+def _load_devices() -> list[dict]:
+    if os.path.exists(DEVICES_FILE):
+        with open(DEVICES_FILE) as f:
+            return json.load(f)
+    return []
 
-def sample_display_telemetry(display_config: dict) -> dict:
-    disp_id = display_config["id"]
-    now = time.time()
-    
-    # Check if a fault is currently active on this display
-    active_fault = _active_faults.get(disp_id)
-    if active_fault and now > active_fault["expires_at"]:
-        _active_faults.pop(disp_id, None)
-        active_fault = None
-        
-    fault_type = active_fault["fault_type"] if active_fault else None
 
-    # Base telemetry values with small natural physical sensor jitter
-    target_fps = display_config["baseline_fps"]
-    fps_jitter = random.uniform(-1.2, 0.8)
-    fps = round(max(0.0, target_fps + fps_jitter), 1)
-    
-    gpu_temp = round(display_config["baseline_gpu_temp"] + random.uniform(-1.0, 1.5), 1)
-    panel_temp = round(display_config["baseline_panel_temp"] + random.uniform(-0.5, 0.8), 1)
-    touch_latency = round(display_config["baseline_touch_latency"] + random.uniform(-1.0, 1.5), 1)
-    
-    frame_time = round(1000.0 / max(1.0, fps), 2)
-    vram_pct = round(62.0 + random.uniform(-3.0, 4.0), 1)
-    ambient_lux = random.randint(480, 560)
-    asset_sync_latency = round(4.2 + random.uniform(-0.6, 1.2), 1)
-    touch_points = random.choice([0, 0, 1, 2, 3])
-    chassis_tamper = "CLOSED"
-    signal_lock = True
-    unauthorized_usb = False
-    
-    # Apply Fault Injections if active
-    fault_reasons = []
-    if fault_type == "gpu_thermal":
-        gpu_temp = round(89.5 + random.uniform(0.5, 4.5), 1)
-        fps = round(14.2 + random.uniform(-2.0, 3.0), 1)
-        frame_time = round(1000.0 / fps, 2)
-        vram_pct = 98.4
-        fault_reasons.append("CRITICAL: GPU thermal throttling detected (core temp exceeded 88°C)")
-    elif fault_type == "touch_lag":
-        touch_latency = round(84.0 + random.uniform(5.0, 22.0), 1)
-        fault_reasons.append("WARNING: Capacitive touch digitizer input lag anomaly (>75ms)")
-    elif fault_type == "chassis_tamper":
-        chassis_tamper = "TRIPPED"
-        unauthorized_usb = True
-        fault_reasons.append("SECURITY CRITICAL: Enclosure chassis tamper switch tripped & unauthorized USB port activity")
-    elif fault_type == "frame_drop":
-        fps = round(11.0 + random.uniform(-3.0, 2.0), 1)
-        frame_time = round(1000.0 / fps, 2)
-        fault_reasons.append("WARNING: 3D Configurator rendering pipeline severe frame drop (<15 FPS)")
-    elif fault_type == "signal_loss":
-        signal_lock = False
-        fps = 0.0
-        frame_time = 0.0
-        fault_reasons.append("CRITICAL: Panasonic display HDMI/DP 2.1 video link lock lost")
+SHOWROOM_DISPLAYS = _load_devices()
 
-    # Determine Health Status and Anomaly Score
-    anomaly_score = 0.0
-    status = "HEALTHY"
-    
-    if chassis_tamper == "TRIPPED" or not signal_lock or gpu_temp > 88.0:
-        status = "CRITICAL"
-        anomaly_score = round(random.uniform(88.0, 99.5), 2)
-    elif gpu_temp > 78.0 or touch_latency > 35.0 or fps < (target_fps * 0.6):
-        status = "WARNING"
-        anomaly_score = round(random.uniform(50.0, 75.0), 2)
+_lock = threading.Lock()
+_latest: dict[str, dict] = {}
+_history: dict[str, deque] = {}
+
+
+def _device_config(device_id: str) -> dict:
+    cfg = next((d for d in SHOWROOM_DISPLAYS if d["id"] == device_id), None)
+    return cfg or {"id": device_id, "name": device_id, "location": "unregistered", "model": "unknown", "target_fps": 60}
+
+
+def ingest(device_id: str, metrics: dict, now: float | None = None) -> dict:
+    """Store one report from a kiosk agent and return the evaluated record."""
+    now = now or time.time()
+    clean = {k: metrics.get(k) for k in DIAGNOSTIC_KEYS if metrics.get(k) is not None}
+    if clean.get("fps"):
+        clean["frame_time_ms"] = round(1000.0 / clean["fps"], 2)
+    with _lock:
+        hist = _history.setdefault(device_id, deque(maxlen=HISTORY_POINTS))
+        record = evaluate(device_id, clean, list(hist), now)
+        hist.append({"ts": now, **clean})
+        _latest[device_id] = {"ts": now, "metrics": clean}
+    return record
+
+
+def _zscores(current: dict, history: list[dict]) -> dict[str, float]:
+    out = {}
+    for m in NUMERIC_METRICS:
+        series = [h[m] for h in history if isinstance(h.get(m), int | float)]
+        if m in current and len(series) >= BASELINE_MIN:
+            sd = statistics.pstdev(series)
+            if sd > 1e-6:
+                out[m] = round((current[m] - statistics.fmean(series)) / sd, 2)
+    return out
+
+
+def evaluate(device_id: str, d: dict, history: list[dict], now: float, reported_at: float | None = None) -> dict:
+    cfg = _device_config(device_id)
+    target_fps = d.get("target_fps") or cfg.get("target_fps", 60)
+    reasons: list[str] = []
+    critical = warning = False
+
+    if reported_at is not None and now - reported_at > OFFLINE_AFTER_S:
+        status = "OFFLINE"
+        reasons.append(f"No telemetry for {int(now - reported_at)} s")
+        z = {}
     else:
-        status = "HEALTHY"
-        anomaly_score = round(random.uniform(2.0, 14.0), 2)
+        if (d.get("gpu_temp_c") or 0) >= 88:
+            critical = True
+            reasons.append(f"CRITICAL: GPU at {d['gpu_temp_c']} °C (thermal throttling range)")
+        if d.get("signal_lock") is False:
+            critical = True
+            reasons.append("CRITICAL: display video signal lost")
+        if d.get("chassis_tamper") == "TRIPPED":
+            critical = True
+            reasons.append("SECURITY: enclosure tamper switch open")
+        if 78 <= (d.get("gpu_temp_c") or 0) < 88:
+            warning = True
+            reasons.append(f"WARNING: GPU at {d['gpu_temp_c']} °C")
+        if (d.get("touch_latency_ms") or 0) >= 35:
+            warning = True
+            reasons.append(f"WARNING: touch latency {d['touch_latency_ms']} ms")
+        if d.get("fps") is not None and d["fps"] < 0.6 * target_fps:
+            warning = True
+            reasons.append(f"WARNING: rendering at {d['fps']} FPS (target {target_fps})")
+        for key, label in (("cpu_pct", "CPU"), ("mem_pct", "memory")):
+            if (d.get(key) or 0) >= 90:
+                warning = True
+                reasons.append(f"WARNING: {label} at {d[key]}%")
 
-    telemetry_record = {
-        "id": disp_id,
-        "name": display_config["name"],
-        "model": display_config["model"],
-        "location": display_config["location"],
-        "vehicle_model": display_config["vehicle_model"],
-        "resolution": display_config["resolution"],
-        "gpu_model": display_config["gpu_model"],
+        z = _zscores(d, history)
+        outliers = {m: v for m, v in z.items() if abs(v) >= 3}
+        if outliers:
+            warning = True
+            reasons.append("ANOMALY: " + ", ".join(f"{m} z={v}" for m, v in outliers.items()))
+        status = "CRITICAL" if critical else "WARNING" if warning else "HEALTHY"
+
+    anomaly = min(100.0, round(max((abs(v) for v in z.values()), default=0.0) * 20, 2))
+    if status == "CRITICAL":
+        anomaly = 100.0
+
+    return {
+        **{k: cfg.get(k) for k in ("id", "name", "model", "location", "vehicle_model", "resolution", "gpu_model")},
+        "id": device_id,
         "status": status,
-        "anomaly_score": anomaly_score,
-        "timestamp": now,
-        "diagnostics": {
-            "fps": fps,
-            "target_fps": target_fps,
-            "frame_time_ms": frame_time,
-            "gpu_temp_c": gpu_temp,
-            "panel_temp_c": panel_temp,
-            "vram_usage_pct": vram_pct,
-            "touch_latency_ms": touch_latency,
-            "touch_points_active": touch_points,
-            "touch_status": "CALIBRATING" if touch_latency > 50 else "OPERATIONAL",
-            "ambient_lux": ambient_lux,
-            "signal_lock": signal_lock,
-            "chassis_tamper": chassis_tamper,
-            "unauthorized_usb": unauthorized_usb,
-            "asset_sync_latency_ms": asset_sync_latency,
-            "backlight_hours": display_config["backlight_hours"],
-            "power_rail_voltage": 12.02,
-        },
-        "fault_reasons": fault_reasons,
-        "active_fault": fault_type
+        "anomaly_score": anomaly,
+        "zscores": z,
+        "timestamp": reported_at if reported_at is not None else now,
+        "diagnostics": {**{k: None for k in DIAGNOSTIC_KEYS}, **d, "target_fps": target_fps},
+        "fault_reasons": reasons,
     }
-    
-    # Store in historical buffer for sparklines
-    buf = _history_buffers[disp_id]
-    buf.append({
-        "time": time.strftime("%H:%M:%S", time.localtime(now)),
-        "fps": fps,
-        "gpu_temp": gpu_temp,
-        "panel_temp": panel_temp,
-        "touch_latency": touch_latency,
-        "status": status
-    })
-    if len(buf) > MAX_HISTORY_POINTS:
-        buf.pop(0)
 
-    return telemetry_record
+
+def _current(device_id: str, now: float) -> dict:
+    latest = _latest.get(device_id)
+    if latest is None:
+        rec = evaluate(device_id, {}, [], now, reported_at=0.0)
+        rec["fault_reasons"] = ["Never reported. Start agents/kiosk_agent.py on this display."]
+        rec["timestamp"] = None
+        return rec
+    hist = list(_history.get(device_id, []))[:-1]
+    return evaluate(device_id, latest["metrics"], hist, now, reported_at=latest["ts"])
+
 
 def get_showroom_fleet_telemetry() -> dict:
-    """Returns real-time telemetry for all Panasonic showroom configurator displays."""
-    devices = [sample_display_telemetry(cfg) for cfg in SHOWROOM_DISPLAYS]
-    
-    total = len(devices)
-    healthy = sum(1 for d in devices if d["status"] == "HEALTHY")
-    warning = sum(1 for d in devices if d["status"] == "WARNING")
-    critical = sum(1 for d in devices if d["status"] == "CRITICAL")
-    
-    avg_fps = round(np.mean([d["diagnostics"]["fps"] for d in devices]), 1)
-    avg_gpu_temp = round(np.mean([d["diagnostics"]["gpu_temp_c"] for d in devices]), 1)
-    avg_touch_latency = round(np.mean([d["diagnostics"]["touch_latency_ms"] for d in devices]), 1)
-    
-    fleet_health_score = round(100.0 - (warning * 15.0 + critical * 35.0), 1)
-    fleet_health_score = max(0.0, min(100.0, fleet_health_score))
-    
+    now = time.time()
+    with _lock:
+        ids = [d["id"] for d in SHOWROOM_DISPLAYS] + [i for i in _latest if i not in {d["id"] for d in SHOWROOM_DISPLAYS}]
+        devices = [_current(i, now) for i in ids]
+
+    counts = {s.lower(): sum(1 for d in devices if d["status"] == s) for s in ("HEALTHY", "WARNING", "CRITICAL", "OFFLINE")}
+    reporting = [d for d in devices if d["status"] != "OFFLINE"]
+
+    def avg(key):
+        vals = [d["diagnostics"][key] for d in reporting if isinstance(d["diagnostics"].get(key), int | float)]
+        return round(statistics.fmean(vals), 1) if vals else None
+
+    health = 100.0 - 15.0 * counts["warning"] - 35.0 * counts["critical"] - 20.0 * counts["offline"]
     return {
-        "timestamp": time.time(),
-        "total_displays": total,
-        "fleet_health_score": fleet_health_score,
-        "counts": {
-            "healthy": healthy,
-            "warning": warning,
-            "critical": critical
-        },
-        "averages": {
-            "avg_fps": avg_fps,
-            "avg_gpu_temp_c": avg_gpu_temp,
-            "avg_touch_latency_ms": avg_touch_latency
-        },
-        "displays": devices
+        "timestamp": now,
+        "total_displays": len(devices),
+        "fleet_health_score": max(0.0, min(100.0, health)) if devices else None,
+        "counts": counts,
+        "averages": {"avg_fps": avg("fps"), "avg_gpu_temp_c": avg("gpu_temp_c"), "avg_touch_latency_ms": avg("touch_latency_ms")},
+        "displays": devices,
     }
 
+
 def get_display_detail(display_id: str) -> dict:
-    cfg = next((d for d in SHOWROOM_DISPLAYS if d["id"] == display_id), None)
-    if not cfg:
-        return {"error": f"Display {display_id} not found"}
-        
-    latest = sample_display_telemetry(cfg)
-    history = _history_buffers.get(display_id, [])
-    
-    return {
-        "telemetry": latest,
-        "history": history
-    }
+    now = time.time()
+    with _lock:
+        latest = _current(display_id, now)
+        history = [
+            {
+                "time": time.strftime("%H:%M:%S", time.localtime(h["ts"])),
+                "fps": h.get("fps"),
+                "gpu_temp": h.get("gpu_temp_c"),
+                "panel_temp": h.get("panel_temp_c"),
+                "touch_latency": h.get("touch_latency_ms"),
+                "cpu": h.get("cpu_pct"),
+            }
+            for h in list(_history.get(display_id, []))[-30:]
+        ]
+    return {"telemetry": latest, "history": history}
+
+
+def reset() -> None:
+    """Clear all stored telemetry (tests)."""
+    with _lock:
+        _latest.clear()
+        _history.clear()

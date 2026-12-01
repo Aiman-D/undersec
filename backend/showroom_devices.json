@@ -1,0 +1,52 @@
+[
+  {
+    "id": "PAN-CFG-01",
+    "name": "Main Pavilion - 8K Ultra-Wall Configurator",
+    "model": "Panasonic TH-98CQE2U",
+    "location": "Zone 1 - Main Showroom Pavilion",
+    "vehicle_model": "Concept Sport EV",
+    "resolution": "7680x4320 @ 60Hz",
+    "gpu_model": "NVIDIA RTX 4090",
+    "target_fps": 60
+  },
+  {
+    "id": "PAN-CFG-02",
+    "name": "EV Studio - 4K Interactive Touch Pod",
+    "model": "Panasonic TH-65SQE2W",
+    "location": "Zone 3 - EV Studio West",
+    "vehicle_model": "Electric SUV",
+    "resolution": "3840x2160 @ 60Hz",
+    "gpu_model": "NVIDIA RTX 4080 Super",
+    "target_fps": 60
+  },
+  {
+    "id": "PAN-CFG-03",
+    "name": "VIP Lounge - Dual Curved OLED Kiosk",
+    "model": "Panasonic TX-65MZ2000",
+    "location": "VIP Executive Suite",
+    "vehicle_model": "Bespoke Edition",
+    "resolution": "3840x2160 @ 120Hz",
+    "gpu_model": "NVIDIA RTX 4090",
+    "target_fps": 120
+  },
+  {
+    "id": "PAN-CFG-04",
+    "name": "Materials & Trim Multi-touch Table",
+    "model": "Panasonic Touch-Station",
+    "location": "Design & Material Studio",
+    "vehicle_model": "Interior finishes",
+    "resolution": "3840x2160 @ 60Hz",
+    "gpu_model": "NVIDIA RTX 3080 Ti",
+    "target_fps": 60
+  },
+  {
+    "id": "PAN-CFG-05",
+    "name": "Entrance Foyer - Portfolio Station",
+    "model": "Panasonic TH-55SQ2H",
+    "location": "Showroom Welcome Lobby",
+    "vehicle_model": "Full lineup",
+    "resolution": "3840x2160 @ 60Hz",
+    "gpu_model": "Integrated",
+    "target_fps": 60
+  }
+]
