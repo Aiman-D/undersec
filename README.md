@@ -51,30 +51,29 @@ Modern enterprise and showroom environments face hybrid cyber-physical attack su
 ```
 
 ### 1. PostgreSQL v3 Wire Protocol TCP Proxy (asyncio)
-- **Zero-Latency In-Memory Packet Interception**: Listens on TCP port `5432` (or `9000`), parsing raw PostgreSQL v3 wire packets (`SSLRequest`, `StartupMessage`, `Query ('Q')`).
-- **AST Deep Packet Inspection (DPI)**: Tokenizes query trees with `sqlparse` to detect nested comment bypasses, schema destruction (`DROP`, `ALTER`, `TRUNCATE`), multi-statement piggybacking, and `UNION` exfiltration tokens.
-- **Inline Isolation Forest Inference**: Embeds trained `IsolationForest` scoring directly in the proxy loop. When anomaly thresholds are violated, the proxy immediately emits a `FATAL` error packet (`'E'`) and **drops the TCP client socket**.
+- **Transparent proxy**: sits between the application and a real PostgreSQL server (`app → :6432 → UPSTREAM_HOST:5432`). Startup, authentication (md5/SCRAM), result sets and errors are relayed byte-for-byte.
+- **Inline inspection**: every simple-protocol `Query ('Q')` and extended-protocol `Parse ('P')` message is inspected *before* it is forwarded.
+- **Two independent signals** (`backend/app/core/sql_guard.py`, shared with the REST API):
+  - **Isolation Forest** (unsupervised) scores an 11-feature vector extracted from the `sqlparse` AST against a baseline of normal application traffic.
+  - **AST deep packet inspection** flags stacked statements, DDL/TRUNCATE, `UNION` exfiltration, tautologies (`OR 1=1`, `OR 'a'='a'`), `UPDATE`/`DELETE` without `WHERE`, and inline comments.
+  - The stricter verdict wins, and every log records which signal decided (`isolation_forest`, `dpi`, or `both`). Scoring is fully deterministic.
+- **Socket drop**: a BLOCKED query never reaches the database. The proxy sends a `FATAL` ErrorResponse (`'E'`) and closes both sockets.
 
-### 2. Panasonic Showroom Hardware Health Telemetry
-- **Interactive Vehicle-Configurator Fleet**: Tracks live diagnostic telemetry across 5 showroom display kiosks:
-  - `PAN-CFG-01`: Main Pavilion - 8K Ultra-Wall Configurator (*Panasonic TH-98CQE2U / Lexus Concept Sport EV*)
-  - `PAN-CFG-02`: EV Studio - 4K Interactive Touch Pod (*Panasonic TH-65SQE2W / Lexus RZ 450e SUV*)
-  - `PAN-CFG-03`: VIP Bespoke Lounge - Dual Curved OLED Kiosk (*Panasonic TX-65MZ2000 Pro / Toyota Crown Signia*)
-  - `PAN-CFG-04`: Materials & Trim Multi-Touch Table (*Panasonic Touch-Station Pro / Interior Finishes*)
-  - `PAN-CFG-05`: Entrance Foyer - Interactive Portfolio Station (*Panasonic TH-55SQ2H / Commercial Signage*)
-- **Telemetry Monitored**: 3D Unreal/WebGL viewport rendering FPS, GPU core thermal state (°C), panel backlight temperature (°C), capacitive multi-touch digitizer latency (ms), active touch points, HDMI 2.1 signal lock, and enclosure chassis tamper switches.
-- **Fault Injection Sandbox**: Live simulation triggers for GPU thermal surge, touch digitizer lag, chassis tamper alerts, and frame crashes.
+### 2. Showroom Display Hardware Telemetry
+- **Kiosk agent** (`agents/kiosk_agent.py`) runs on each display PC and reports real metrics every few seconds: CPU/memory/disk/CPU temperature (psutil), GPU temperature/utilisation/VRAM (`nvidia-smi`), plus FPS, touch latency, video-signal lock and chassis tamper state if the configurator app writes them to a small JSON file.
+- **Health rules**: CRITICAL for GPU ≥ 88 °C, lost video signal or an open tamper switch; WARNING for GPU ≥ 78 °C, touch latency ≥ 35 ms, FPS < 60 % of target, or CPU/memory ≥ 90 %; OFFLINE after 30 s of silence.
+- **Per-device anomaly detection**: each metric is compared against that display's own rolling baseline; |z| ≥ 3 raises a WARNING even when no fixed limit is crossed.
+- Displays are registered in `backend/showroom_devices.json`.
 
 ### 3. YOLOv8 CCTV Zone-Intrusion Engine
-- **Perimeter & Physical Asset Protection**: Powered by `Ultralytics YOLOv8` with PyTorch 2.6 runtime compatibility.
-- **Spatial Security Zones**:
-  - `ZONE-01-CONCEPT`: Restricted Vehicle Stage (*Prototype Concept Car*)
-  - `ZONE-02-PROXY-CORE`: UnderSec Gateway & Database Proxy Cabinet Enclosure (*Critical Infrastructure*)
-  - `ZONE-03-CONFIGURATOR`: Customer Interactive Configurator Corridor (*Public Zone*)
-- **Footprint Intersection Logic**: Evaluates ground-contact points against polygon zone boundaries to distinguish authorized showroom visitors from perimeter intruders, generating live annotated JPEG streams and anomaly scores.
+- **Real video input** from `CCTV_SOURCE`: a webcam index, a video file (looped), or an RTSP/HTTP camera stream.
+- **Person detection** with Ultralytics YOLOv8 (COCO class 0, confidence ≥ 0.40).
+- **Footprint logic**: each person's ground-contact point (bottom-centre of the box) is tested against zones defined in normalised coordinates, so they work at any resolution (override with `CCTV_ZONES_FILE`).
+- **Dwell-aware threat score**: `100 × severity_weight × confidence × min(1, 0.5 + dwell_s/10)`, so a brief, low-confidence detection scores lower than someone standing in a critical zone for 10 seconds.
+- `POST /api/cctv/analyze` runs the same engine on an uploaded still image.
 
 ### 4. Real-Time XGBoost Chrome Phishing Extension (7 URL Heuristic Features)
-- **Trained Machine Learning Model**: Gradient boosted decision tree (`XGBClassifier`) evaluating **7 structural heuristic features**:
+- **Trained Machine Learning Model**: Gradient boosted decision tree (`XGBClassifier`) evaluating **7 structural heuristic features**. Retrain on any public labelled URL set (e.g. Kaggle *Malicious URLs*) with `python train_phishing_model.py --dataset urls.csv`, which prints held-out precision/recall and ROC-AUC:
   1. `len_url`: Total URL length
   2. `len_host`: Hostname length
   3. `count_digits`: Total digits in URL
@@ -95,7 +94,7 @@ Modern enterprise and showroom environments face hybrid cyber-physical attack su
 | Domain | Technologies |
 |---|---|
 | **L1 Wire Proxy** | Python 3.12, `asyncio`, `struct`, `sqlparse`, `scikit-learn` (Isolation Forest) |
-| **L2 Showroom Telemetry** | Python, FastAPI, NumPy, psutil, interactive diagnostic simulator |
+| **L2 Showroom Telemetry** | Python kiosk agent (psutil, nvidia-smi), FastAPI ingestion, rolling z-score anomaly detection |
 | **L3 Vision Engine** | `ultralytics` (YOLOv8), `opencv-python-headless`, PyTorch 2.6 |
 | **L4 Client Security** | `xgboost`, Chrome Extension (Manifest v3, Service Worker) |
 | **GenAI Intelligence** | Ollama local LLM (`llama3`), background task correlation |
@@ -118,12 +117,22 @@ pip install -r requirements.txt
 uvicorn main:app --reload --port 8000
 ```
 
-In a separate terminal, start the PostgreSQL Wire Protocol TCP Proxy:
+In a separate terminal, start the proxy in front of your PostgreSQL server:
 ```bash
 cd backend
-python tcp_proxy.py
+UPSTREAM_HOST=localhost UPSTREAM_PORT=5432 PROXY_PORT=6432 python tcp_proxy.py
+# then point the app (or psql) at the proxy:
+psql "host=localhost port=6432 user=app dbname=app sslmode=disable"
 ```
-*The proxy will listen on `0.0.0.0:5432` (or fall back to port `9000` if 5432 is occupied).*
+
+Optional: real inputs for layers 2 and 3:
+```bash
+# CCTV: webcam 0, a recorded clip, or an IP camera
+export CCTV_SOURCE=0            # or /path/to/showroom.mp4 or rtsp://user:pass@camera/stream
+
+# On each display PC
+UNDERSEC_API=http://<gateway>:8000 DEVICE_ID=PAN-CFG-01 python agents/kiosk_agent.py
+```
 
 ### 2. Frontend React Dashboard
 
@@ -141,35 +150,20 @@ npm start
 3. Click **Load unpacked** and select the `/extension` directory in this repository.
 4. The **UnderSec Phishing Guard** icon will appear in your extensions bar, automatically inspecting active tabs via your local FastAPI engine.
 
-### 4. Live Multi-Layer Demo Traffic Generator
-
-To simulate real-time traffic across all 4 layers (queries, display telemetry, CCTV breaches, phishing checks, and Ollama incident briefings):
-```bash
-python demo_runner.py
-```
-
 ---
 
-## 🧪 Comprehensive Verification
-
-UnderSec includes automated tests validating all 4 layers, model inference, and wire protocol socket behavior:
+## 🧪 Tests & Evaluation
 
 ```bash
-cd backend
-PYTHONPATH=. pytest tests/ -v
+pytest -q                                   # from the repo root (see pytest.ini)
+cd backend && python evaluate_sql_guard.py  # precision/recall of Isolation Forest vs DPI vs combined
 ```
 
-### Verified Test Matrix:
-- `test_ast_deep_packet_inspection_drop_table`: AST classification of destructive schema changes.
-- `test_ast_deep_packet_inspection_union_sqli`: AST detection of `UNION` exfiltration tokens.
-- `test_isolation_forest_scoring`: Verifies normal vs anomalous scoring separation.
-- `test_tcp_proxy_drops_sqli_socket`: Proves TCP proxy immediately writes error packet and closes client socket on SQLi.
-- `test_showroom_fleet_telemetry`: Verifies telemetry from all 5 Panasonic vehicle-configurator displays.
-- `test_showroom_fault_injection_and_recovery`: Tests diagnostic fault injection and recovery.
-- `test_cctv_intrusion_detection_and_frame_gen`: Validates YOLOv8 zone intrusion spatial detection and JPEG frame synthesis.
-- `test_extract_7_url_heuristic_features`: Validates extraction of all 7 URL heuristic features.
-- `test_xgboost_phishing_inference`: Tests trained XGBoost classifier on safe and phishing URLs.
-- `test_incident_summarization_fallback`: Tests multi-layer Ollama incident summarization and structured fallback.
+- **Wire protocol**: the proxy is tested against a fake upstream PostgreSQL. Allowed queries are forwarded and answered by the upstream; blocked queries (simple and extended protocol) never reach it, and the client socket is dropped.
+- **SQL guard**: injection patterns are blocked, normal application queries are not, and scoring is deterministic.
+- **Telemetry**: offline detection, threshold rules, and z-score anomalies against a device's own baseline.
+- **CCTV**: zone mapping, dwell timers and threat scoring on detections; endpoint behaviour with no camera configured.
+- **Phishing**: 7-feature extraction and XGBoost inference.
 
 ---
 

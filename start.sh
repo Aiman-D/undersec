@@ -14,7 +14,7 @@ python3 -m uvicorn main:app --port 8000 &
 BACKEND_PID=$!
 
 # 2. Start PostgreSQL v3 Wire Protocol TCP Proxy
-echo "[2/3] Starting PostgreSQL Wire DPI Proxy (Port 5432 / 9000)..."
+echo "[2/3] Starting PostgreSQL Wire DPI Proxy (:${PROXY_PORT:-6432} -> ${UPSTREAM_HOST:-localhost}:${UPSTREAM_PORT:-5432})..."
 python3 tcp_proxy.py &
 PROXY_PID=$!
 
@@ -27,10 +27,11 @@ FRONTEND_PID=$!
 echo "=========================================================="
 echo "UnderSec Suite is operational:"
 echo "  • FastAPI Central Gateway:   http://localhost:8000"
-echo "  • PostgreSQL TCP DPI Proxy:  localhost:5432 (or 9000)"
+echo "  • PostgreSQL TCP DPI Proxy:  localhost:${PROXY_PORT:-6432} -> ${UPSTREAM_HOST:-localhost}:${UPSTREAM_PORT:-5432}"
 echo "  • React Showroom Dashboard:  http://localhost:3000"
 echo "  • Chrome Extension Folder:   ./extension"
-echo "  • Traffic Generator:         python3 demo_runner.py"
+echo "  • CCTV source:               ${CCTV_SOURCE:-not set (export CCTV_SOURCE=0 | video.mp4 | rtsp://...)}"
+echo "  • Kiosk telemetry:           python3 agents/kiosk_agent.py  (one per display)"
 echo "=========================================================="
 echo "Press Ctrl+C to stop all services."
 
