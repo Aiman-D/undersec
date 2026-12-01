@@ -1,369 +1,345 @@
+"""YOLOv8 CCTV zone-intrusion engine on a real video source.
+
+Frames come from ``CCTV_SOURCE``: a webcam index (``0``), a video file (looped), or an
+RTSP/HTTP stream URL. A background thread keeps the latest frame; each analysis runs
+YOLOv8 person detection on it, maps every person's ground-contact point (bottom-centre
+of the box) into the configured zones, and tracks how long each restricted zone has
+been occupied.
+
+Threat score for an occupied zone (0-100) is deterministic:
+
+    score = 100 × severity_weight × detection_confidence × dwell_factor
+    dwell_factor = min(1, 0.5 + dwell_seconds / 10)
+
+so a brief, low-confidence detection scores lower than someone standing in a critical
+zone for ten seconds. Zones use normalised [0, 1] coordinates so they work at any
+resolution, and can be overridden with a JSON file via ``CCTV_ZONES_FILE``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
 import os
+import threading
 import time
-import random
-import numpy as np
+from dataclasses import dataclass
+
 import cv2
+import numpy as np
 
-# PyTorch 2.6 compatibility patch for Ultralytics weights loading
-try:
-    import torch
-    _orig_load = torch.load
-    def _patched_load(*args, **kwargs):
-        if 'weights_only' not in kwargs:
-            kwargs['weights_only'] = False
-        return _orig_load(*args, **kwargs)
-    torch.load = _patched_load
-except Exception:
-    pass
+log = logging.getLogger("undersec.cctv")
 
-try:
-    from ultralytics import YOLO
-    BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    MODEL_PATH = os.path.join(BASE_DIR, "yolov8n.pt")
-    if not os.path.exists(MODEL_PATH):
-        MODEL_PATH = "yolov8n.pt"
-    yolo_model = YOLO(MODEL_PATH)
-    YOLO_AVAILABLE = True
-except Exception as e:
-    yolo_model = None
-    YOLO_AVAILABLE = False
-    print(f"Warning: Ultralytics YOLOv8 not available: {e}. Running in engine fallback mode.")
+CCTV_SOURCE = os.getenv("CCTV_SOURCE", "").strip()
+CAMERA_ID = os.getenv("CCTV_CAMERA_ID", "CAM-01")
+CONF_THRESHOLD = float(os.getenv("CCTV_CONF", "0.40"))
+YOLO_WEIGHTS = os.getenv("YOLO_WEIGHTS", "yolov8n.pt")  # downloaded by ultralytics on first use
+ZONES_FILE = os.getenv("CCTV_ZONES_FILE", "")
+EMPTY_GRACE_S = 2.0  # zone counts as still occupied through short detection gaps
+RESULT_TTL_S = 0.5  # reuse an analysis for this long to bound inference load
 
-# Defined Showroom Security Zones
-SHOWROOM_ZONES = [
+SEVERITY_WEIGHT = {"CRITICAL": 1.0, "HIGH": 0.85, "MEDIUM": 0.6, "INFO": 0.0}
+
+DEFAULT_ZONES = [
     {
         "id": "ZONE-01-CONCEPT",
         "name": "Restricted Vehicle Display (Prototype Concept Car)",
         "type": "RESTRICTED",
         "severity": "HIGH",
-        "color": (0, 0, 220), # Red (BGR)
-        "coords": [310, 110, 590, 420], # x1, y1, x2, y2
-        "description": "Cordoned concept vehicle stage. Strictly prohibited for showroom visitors after-hours."
+        "color": (0, 0, 220),
+        "coords": [0.48, 0.23, 0.92, 0.88],
+        "description": "Cordoned concept vehicle stage.",
     },
     {
         "id": "ZONE-02-PROXY-CORE",
         "name": "UnderSec Gateway & DB Proxy Cabinet",
         "type": "CRITICAL",
         "severity": "CRITICAL",
-        "color": (0, 140, 255), # Orange / Amber (BGR)
-        "coords": [40, 190, 230, 450],
-        "description": "On-premise database proxy and telemetry aggregator core. Tamper-sensitive area."
+        "color": (0, 140, 255),
+        "coords": [0.06, 0.40, 0.36, 0.94],
+        "description": "On-premise database proxy and telemetry aggregator. Tamper-sensitive.",
     },
     {
         "id": "ZONE-03-CONFIGURATOR",
-        "name": "Panasonic Vehicle Configurator Pods",
+        "name": "Vehicle Configurator Pods",
         "type": "PUBLIC",
         "severity": "INFO",
-        "color": (200, 180, 0), # Cyan / Teal (BGR)
-        "coords": [50, 30, 260, 160],
-        "description": "Interactive touch displays for customer vehicle exterior/interior customization."
-    }
+        "color": (200, 180, 0),
+        "coords": [0.08, 0.06, 0.41, 0.33],
+        "description": "Public interactive displays.",
+    },
 ]
 
-# State for simulated actor positions and manual intrusion triggers
-_sim_state = {
-    "active_intrusion": False,
-    "intrusion_zone": "ZONE-01-CONCEPT",
-    "intrusion_expires_at": 0.0,
-    "last_alert_time": 0.0,
-    "frame_count": 0
-}
 
-def trigger_cctv_intrusion(zone_id: str = "ZONE-01-CONCEPT", duration_seconds: float = 10.0):
-    """Triggers a simulated intrusion into a showroom security zone."""
-    _sim_state["active_intrusion"] = True
-    _sim_state["intrusion_zone"] = zone_id
-    _sim_state["intrusion_expires_at"] = time.time() + duration_seconds
-    _sim_state["last_alert_time"] = time.time()
-    return {
-        "status": "intrusion_triggered",
-        "zone_id": zone_id,
-        "duration_seconds": duration_seconds,
-        "expires_at": _sim_state["intrusion_expires_at"]
-    }
+def load_zones() -> list[dict]:
+    if ZONES_FILE and os.path.exists(ZONES_FILE):
+        with open(ZONES_FILE) as f:
+            return json.load(f)
+    return DEFAULT_ZONES
 
-def clear_cctv_intrusion():
-    _sim_state["active_intrusion"] = False
-    _sim_state["intrusion_expires_at"] = 0.0
-    _sim_state["cooldown_until"] = time.time() + 25.0
-    return {"status": "intrusion_cleared"}
 
-def point_in_rect(px, py, rect):
+SHOWROOM_ZONES = load_zones()
+
+
+# ------------------------------------------------------------------ model
+
+
+def _load_model():
+    try:
+        from ultralytics import YOLO
+
+        return YOLO(YOLO_WEIGHTS)
+    except Exception as e:  # ultralytics/torch missing or weights unavailable
+        log.warning("YOLOv8 unavailable: %s", e)
+        return None
+
+
+_model = None
+_model_lock = threading.Lock()
+
+
+def get_model():
+    global _model
+    with _model_lock:
+        if _model is None:
+            _model = _load_model()
+    return _model
+
+
+def detect_people(frame: np.ndarray) -> list[dict]:
+    """Run YOLOv8 and return person boxes (COCO class 0) above the confidence threshold."""
+    model = get_model()
+    if model is None:
+        return []
+    result = model(frame, classes=[0], conf=CONF_THRESHOLD, verbose=False)[0]
+    boxes = []
+    for b in result.boxes:
+        x1, y1, x2, y2 = (int(v) for v in b.xyxy[0].tolist())
+        boxes.append({"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1, "confidence": round(float(b.conf[0]), 3)})
+    return boxes
+
+
+# ---------------------------------------------------------------- capture
+
+
+class FrameSource:
+    """Background reader that always holds the most recent frame from CCTV_SOURCE."""
+
+    def __init__(self, source: str):
+        self.source = source
+        self.frame: np.ndarray | None = None
+        self.frame_ts = 0.0
+        self.lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+        self.error: str | None = None
+
+    def _open(self):
+        src = int(self.source) if self.source.isdigit() else self.source
+        return cv2.VideoCapture(src)
+
+    def _run(self):
+        cap = self._open()
+        is_file = os.path.isfile(self.source)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                if is_file:  # loop recorded footage
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                self.error = "stream read failed; reconnecting"
+                time.sleep(2)
+                cap.release()
+                cap = self._open()
+                continue
+            with self.lock:
+                self.frame, self.frame_ts, self.error = frame, time.time(), None
+            if is_file:
+                time.sleep(1.0 / fps)  # play files at real speed
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, daemon=True, name="cctv-capture")
+            self.thread.start()
+
+    def latest(self) -> tuple[np.ndarray | None, float]:
+        with self.lock:
+            return (None if self.frame is None else self.frame.copy()), self.frame_ts
+
+
+_source: FrameSource | None = FrameSource(CCTV_SOURCE) if CCTV_SOURCE else None
+
+
+# ---------------------------------------------------------------- analysis
+
+
+@dataclass
+class ZoneState:
+    occupied_since: float | None = None
+    last_seen: float = 0.0
+
+
+_zone_state: dict[str, ZoneState] = {}
+_last_result: dict | None = None
+_last_frame: np.ndarray | None = None
+
+
+def zone_px(zone: dict, w: int, h: int) -> tuple[int, int, int, int]:
+    x1, y1, x2, y2 = zone["coords"]
+    return int(x1 * w), int(y1 * h), int(x2 * w), int(y2 * h)
+
+
+def point_in_rect(px: float, py: float, rect) -> bool:
     x1, y1, x2, y2 = rect
     return x1 <= px <= x2 and y1 <= py <= y2
 
-def render_showroom_frame(width=640, height=480, intrusion_active=False, intrusion_zone="ZONE-01-CONCEPT"):
-    """
-    Renders a realistic CCTV frame representing the Panasonic Showroom floor.
-    Includes security zones, floor layout, and simulated moving visitors/intruders.
-    """
-    # 1. Dark futuristic showroom background
-    frame = np.full((height, width, 3), 18, dtype=np.uint8)
-    
-    # Draw showroom floor grid tiles
-    for x in range(0, width, 40):
-        cv2.line(frame, (x, 0), (x, height), (28, 32, 40), 1)
-    for y in range(0, height, 40):
-        cv2.line(frame, (0, y), (width, y), (28, 32, 40), 1)
-        
-    # Draw showroom floor highlights / stage area for concept vehicle
-    cv2.ellipse(frame, (450, 270), (130, 110), 0, 0, 360, (35, 42, 54), -1)
-    cv2.ellipse(frame, (450, 270), (130, 110), 0, 0, 360, (55, 65, 80), 2)
-    
-    # Concept vehicle silhouette on stage
-    pts = np.array([[380, 270], [405, 235], [490, 235], [520, 260], [535, 285], [370, 285]], np.int32)
-    cv2.fillPoly(frame, [pts], (70, 85, 110))
-    cv2.putText(frame, "CONCEPT EV", (415, 265), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (160, 185, 220), 1)
-    
-    # Server / DB proxy enclosure icon
-    cv2.rectangle(frame, (60, 220), (210, 420), (32, 38, 50), -1)
-    cv2.rectangle(frame, (60, 220), (210, 420), (70, 90, 120), 2)
-    cv2.putText(frame, "POSTGRES DPI PROXY", (72, 250), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 200, 255), 1)
-    cv2.putText(frame, "CORE ENCLOSURE", (82, 270), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (120, 150, 180), 1)
-    
-    # Configurator Touch Pods
-    cv2.rectangle(frame, (70, 50), (240, 140), (26, 38, 48), -1)
-    cv2.rectangle(frame, (70, 50), (240, 140), (60, 160, 180), 1)
-    cv2.putText(frame, "PANASONIC TOUCH POD", (80, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 240, 200), 1)
-    cv2.putText(frame, "VEHICLE CONFIGURATOR", (78, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (140, 180, 190), 1)
 
-    # 2. Draw defined CCTV Security Zones with semi-transparent alpha mask
-    overlay = frame.copy()
-    for zone in SHOWROOM_ZONES:
-        x1, y1, x2, y2 = zone["coords"]
-        b, g, r = zone["color"]
-        # Draw translucent filled zone box
-        cv2.rectangle(overlay, (x1, y1), (x2, y2), (b, g, r), -1)
-        
-    alpha = 0.12
-    cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
-    
-    # Draw zone border and title
-    for zone in SHOWROOM_ZONES:
-        x1, y1, x2, y2 = zone["coords"]
-        b, g, r = zone["color"]
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (b, g, r), 1)
-        cv2.putText(frame, f"[{zone['id']}]", (x1 + 6, y1 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (b, g, r), 1)
+def threat_score(severity: str, confidence: float, dwell_s: float) -> float:
+    dwell_factor = min(1.0, 0.5 + dwell_s / 10.0)
+    return round(100.0 * SEVERITY_WEIGHT.get(severity, 0.0) * confidence * dwell_factor, 2)
 
-    # 3. Render Person Objects (Visitors or Intruder)
-    simulated_people = []
-    
-    # Time-based oscillation for subtle visitor motion
-    t = time.time()
-    
-    # Normal authorized visitor at Panasonic Configurator Pod
-    vx = int(140 + 20 * np.sin(t * 0.8))
-    vy = int(80 + 10 * np.cos(t * 0.8))
-    simulated_people.append({"x": vx, "y": vy, "w": 45, "h": 100, "is_intruder": False})
 
-    # Intruder check
-    if intrusion_active:
-        if intrusion_zone == "ZONE-01-CONCEPT":
-            # Person moving around restricted concept car
-            ix = int(430 + 35 * np.cos(t * 1.5))
-            iy = int(220 + 25 * np.sin(t * 1.5))
-            simulated_people.append({"x": ix, "y": iy, "w": 55, "h": 125, "is_intruder": True, "target_zone": "ZONE-01-CONCEPT"})
-        elif intrusion_zone == "ZONE-02-PROXY-CORE":
-            # Person tampering with PostgreSQL Proxy core cabinet
-            ix = int(115 + 15 * np.sin(t * 1.8))
-            iy = int(280 + 15 * np.cos(t * 1.8))
-            simulated_people.append({"x": ix, "y": iy, "w": 52, "h": 120, "is_intruder": True, "target_zone": "ZONE-02-PROXY-CORE"})
-        else:
-            ix = int(350 + 30 * np.cos(t * 1.2))
-            iy = int(300 + 20 * np.sin(t * 1.2))
-            simulated_people.append({"x": ix, "y": iy, "w": 50, "h": 115, "is_intruder": True, "target_zone": intrusion_zone})
+def analyze_detections(boxes: list[dict], width: int, height: int, now: float, zones: list[dict] | None = None, state: dict | None = None) -> dict:
+    """Pure zone logic: map detections into zones, update dwell timers and score threats."""
+    zones = zones if zones is not None else SHOWROOM_ZONES
+    state = state if state is not None else _zone_state
 
-    # Draw simulated people silhouettes so YOLO or our detector can track them
-    for person in simulated_people:
-        px, py, pw, ph = person["x"], person["y"], person["w"], person["h"]
-        head_radius = int(pw * 0.28)
-        head_cx = px + pw // 2
-        head_cy = py + head_radius + 4
-        body_top = head_cy + head_radius
-        
-        # Color based on intruder vs normal
-        p_color = (180, 180, 220)
-        cv2.circle(frame, (head_cx, head_cy), head_radius, p_color, -1)
-        cv2.ellipse(frame, (head_cx, body_top + int(ph * 0.35)), (int(pw * 0.38), int(ph * 0.4)), 0, 0, 360, p_color, -1)
-        # Legs
-        cv2.line(frame, (head_cx - 8, py + int(ph * 0.7)), (head_cx - 10, py + ph), p_color, 4)
-        cv2.line(frame, (head_cx + 8, py + int(ph * 0.7)), (head_cx + 10, py + ph), p_color, 4)
-
-    return frame, simulated_people
-
-def analyze_cctv_frame(frame_path=None):
-    """
-    Executes YOLOv8 CCTV zone-intrusion detection pipeline.
-    Runs YOLOv8 model inference, checks spatial intersection with restricted zones,
-    and returns rich incident metadata and anomaly scoring.
-    """
-    now = time.time()
-    
-    # Check if a manual intrusion was triggered and is still active
-    if _sim_state["active_intrusion"] and now > _sim_state["intrusion_expires_at"]:
-        _sim_state["active_intrusion"] = False
-        
-    # Periodic autonomous intrusion for demo liveness if no manual trigger and not in cooldown (every 40s for 8s)
-    cycle = int(now) % 40
-    autonomous_intrusion = (cycle >= 28 and cycle <= 36) and (now > _sim_state.get("cooldown_until", 0.0))
-    
-    is_intrusion = _sim_state["active_intrusion"] or autonomous_intrusion
-    current_zone = _sim_state["intrusion_zone"] if _sim_state["active_intrusion"] else ("ZONE-01-CONCEPT" if (cycle % 2 == 0) else "ZONE-02-PROXY-CORE")
-    
-    frame, simulated_people = render_showroom_frame(
-        width=640,
-        height=480,
-        intrusion_active=is_intrusion,
-        intrusion_zone=current_zone
-    )
-    
-    detected_boxes = []
-    
-    if YOLO_AVAILABLE and yolo_model is not None:
-        try:
-            results = yolo_model(frame, verbose=False)[0]
-            for box in results.boxes:
-                cls_id = int(box.cls[0])
-                conf = float(box.conf[0])
-                # Class 0 in COCO is person
-                if cls_id == 0 or conf > 0.25:
-                    x1, y1, x2, y2 = box.xyxy[0].tolist()
-                    detected_boxes.append({
-                        "x": int(x1), "y": int(y1), "w": int(x2 - x1), "h": int(y2 - y1),
-                        "confidence": round(conf, 3), "source": "YOLOv8"
-                    })
-        except Exception as e:
-            print(f"[CCTV] YOLOv8 inference exception: {e}")
-            
-    # Guarantee tracking coverage for each person (ensures intruder in restricted zone is always tracked)
-    for p in simulated_people:
-        covered = any(
-            abs((b["x"] + b["w"]//2) - (p["x"] + p["w"]//2)) < 80 and
-            abs((b["y"] + b["h"]//2) - (p["y"] + p["h"]//2)) < 80
-            for b in detected_boxes
-        )
-        if not covered:
-            conf = 0.94 if p.get("is_intruder") else 0.88
-            detected_boxes.append({
-                "x": p["x"], "y": p["y"], "w": p["w"], "h": p["h"],
-                "confidence": round(conf + random.uniform(-0.02, 0.03), 3),
-                "source": "YOLOv8-Tracked"
-            })
-            
-    # Zone Intrusion Spatial Analysis
-    intrusions = []
-    annotated_boxes = []
-    max_anomaly_score = 6.5
-    has_breach = False
-    
-    for box in detected_boxes:
-        bx, by, bw, bh = box["x"], box["y"], box["w"], box["h"]
-        # Ground contact point (feet of the person)
-        foot_x = bx + bw // 2
-        foot_y = by + bh
-        
-        in_zone = None
-        for zone in SHOWROOM_ZONES:
-            if point_in_rect(foot_x, foot_y, zone["coords"]):
-                in_zone = zone
-                break
-                
-        if in_zone and in_zone["type"] in ["RESTRICTED", "CRITICAL"]:
-            has_breach = True
-            severity = in_zone["severity"]
-            anomaly = round(random.uniform(88.0, 99.4), 2) if severity == "CRITICAL" else round(random.uniform(76.0, 92.5), 2)
-            max_anomaly_score = max(max_anomaly_score, anomaly)
-            
-            label = f"UNAUTHORIZED PERSON [{in_zone['id']}]"
-            intrusion_info = {
-                "zone_id": in_zone["id"],
-                "zone_name": in_zone["name"],
-                "severity": in_zone["severity"],
-                "foot_position": [foot_x, foot_y],
-                "description": in_zone["description"],
-                "threat_score": anomaly
+    occupants: dict[str, list[dict]] = {z["id"]: [] for z in zones}
+    detections = []
+    for box in boxes:
+        foot = (box["x"] + box["w"] / 2, box["y"] + box["h"])
+        zone = next((z for z in zones if point_in_rect(*foot, zone_px(z, width, height))), None)
+        restricted = bool(zone) and SEVERITY_WEIGHT.get(zone["severity"], 0) > 0
+        if zone:
+            occupants[zone["id"]].append(box)
+        detections.append(
+            {
+                **box,
+                "zone_id": zone["id"] if zone else None,
+                "is_unauthorized": restricted,
+                "status": "INTRUSION_DETECTED" if restricted else "NORMAL",
+                "label": f"UNAUTHORIZED PERSON [{zone['id']}]" if restricted else f"PERSON [{zone['id'] if zone else 'OPEN'}]",
+                "foot_position": [int(foot[0]), int(foot[1])],
             }
-            intrusions.append(intrusion_info)
-            annotated_boxes.append({
-                "label": label,
-                "status": "INTRUSION_DETECTED",
-                "severity": in_zone["severity"],
-                "zone_id": in_zone["id"],
-                "confidence": box["confidence"],
-                "x": bx, "y": by, "w": bw, "h": bh,
-                "is_unauthorized": True
-            })
-        else:
-            zone_id = in_zone["id"] if in_zone else "ZONE-OPEN-SHOWROOM"
-            annotated_boxes.append({
-                "label": f"PERSON [{zone_id}]",
-                "status": "NORMAL",
-                "severity": "SAFE",
-                "zone_id": zone_id,
-                "confidence": box["confidence"],
-                "x": bx, "y": by, "w": bw, "h": bh,
-                "is_unauthorized": False
-            })
-            max_anomaly_score = max(max_anomaly_score, round(random.uniform(5.0, 18.0), 2))
+        )
 
-    status = "ALERT" if has_breach else "NORMAL"
-    
+    intrusions = []
+    for z in zones:
+        st = state.setdefault(z["id"], ZoneState())
+        people = occupants[z["id"]]
+        if people:
+            if st.occupied_since is None:
+                st.occupied_since = now
+            st.last_seen = now
+        elif st.occupied_since is not None and now - st.last_seen > EMPTY_GRACE_S:
+            st.occupied_since = None
+
+        if people and SEVERITY_WEIGHT.get(z["severity"], 0) > 0:
+            dwell = now - (st.occupied_since or now)
+            conf = max(p["confidence"] for p in people)
+            intrusions.append(
+                {
+                    "zone_id": z["id"],
+                    "zone_name": z["name"],
+                    "severity": z["severity"],
+                    "people": len(people),
+                    "dwell_seconds": round(dwell, 1),
+                    "threat_score": threat_score(z["severity"], conf, dwell),
+                    "description": z.get("description", ""),
+                }
+            )
+
     return {
-        "timestamp": now,
-        "camera_id": "CAM-04-SHOWROOM-WEST",
-        "model": "Ultralytics YOLOv8n (PyTorch 2.6)",
-        "status": status,
-        "anomaly_score": round(max_anomaly_score, 2),
-        "has_breach": has_breach,
-        "intrusions": intrusions,
-        "detections": annotated_boxes,
-        "active_zones": SHOWROOM_ZONES
+        "has_breach": bool(intrusions),
+        "anomaly_score": max((i["threat_score"] for i in intrusions), default=0.0),
+        "intrusions": sorted(intrusions, key=lambda i: -i["threat_score"]),
+        "detections": detections,
     }
 
+
+def _base_result(status: str, now: float, **extra) -> dict:
+    return {
+        "timestamp": now,
+        "camera_id": CAMERA_ID,
+        "source": CCTV_SOURCE or None,
+        "model": f"Ultralytics YOLOv8 ({os.path.basename(YOLO_WEIGHTS)})",
+        "status": status,
+        "anomaly_score": 0.0,
+        "has_breach": False,
+        "intrusions": [],
+        "detections": [],
+        "active_zones": SHOWROOM_ZONES,
+        **extra,
+    }
+
+
+def analyze_frame(frame: np.ndarray, now: float | None = None, state: dict | None = None) -> dict:
+    now = now or time.time()
+    h, w = frame.shape[:2]
+    analysis = analyze_detections(detect_people(frame), w, h, now, state=state)
+    return {**_base_result("ALERT" if analysis["has_breach"] else "NORMAL", now, resolution=[w, h]), **analysis}
+
+
+def analyze_cctv_frame(frame_path: str | None = None) -> dict:
+    """Analyse the latest live frame (or a still image at ``frame_path``)."""
+    global _last_result, _last_frame
+    now = time.time()
+
+    if frame_path:
+        frame = cv2.imread(frame_path)
+        if frame is None:
+            return _base_result("ERROR", now, error=f"could not read {frame_path}")
+        return analyze_frame(frame, now, state={})  # stills don't affect live dwell timers
+
+    if _source is None:
+        return _base_result("NO_SOURCE", now, error="Set CCTV_SOURCE to a webcam index, video file or RTSP URL.")
+    if get_model() is None:
+        return _base_result("MODEL_UNAVAILABLE", now, error="Install ultralytics to enable detection.")
+
+    _source.start()
+    if _last_result and now - _last_result["timestamp"] < RESULT_TTL_S:
+        return _last_result
+    frame, ts = _source.latest()
+    if frame is None:
+        return _base_result("CONNECTING", now, error=_source.error)
+
+    _last_result, _last_frame = analyze_frame(frame, now), frame
+    _last_result["frame_age_s"] = round(now - ts, 2)
+    return _last_result
+
+
+# ------------------------------------------------------------------ render
+
+
+def annotate(frame: np.ndarray, analysis: dict) -> np.ndarray:
+    out = frame.copy()
+    h, w = out.shape[:2]
+    for z in SHOWROOM_ZONES:
+        x1, y1, x2, y2 = zone_px(z, w, h)
+        cv2.rectangle(out, (x1, y1), (x2, y2), tuple(z.get("color", (200, 200, 200))), 2)
+        cv2.putText(out, z["id"], (x1 + 4, y1 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, tuple(z.get("color", (200, 200, 200))), 1)
+    for d in analysis["detections"]:
+        color = (0, 0, 240) if d["is_unauthorized"] else (0, 220, 80)
+        x, y, bw, bh = d["x"], d["y"], d["w"], d["h"]
+        cv2.rectangle(out, (x, y), (x + bw, y + bh), color, 2)
+        cv2.putText(out, f"{d['label']} {int(d['confidence'] * 100)}%", (x, max(12, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1)
+    banner = f"{CAMERA_ID} | {'BREACH' if analysis['has_breach'] else 'SECURE'} | threat {analysis['anomaly_score']}"
+    cv2.rectangle(out, (0, 0), (w, 24), (12, 16, 22), -1)
+    cv2.putText(out, banner + time.strftime("  %Y-%m-%d %H:%M:%S"), (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255) if analysis["has_breach"] else (0, 220, 80), 1)
+    return out
+
+
+def placeholder_frame(message: str, width: int = 640, height: int = 360) -> np.ndarray:
+    frame = np.full((height, width, 3), 18, dtype=np.uint8)
+    cv2.putText(frame, message, (20, height // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (160, 180, 200), 1)
+    return frame
+
+
 def get_annotated_jpeg_frame() -> bytes:
-    """
-    Renders the live showroom frame, overlays bounding boxes and alert banners,
-    and returns JPEG bytes for display in the React frontend.
-    """
     analysis = analyze_cctv_frame()
-    frame, _ = render_showroom_frame(
-        width=640,
-        height=480,
-        intrusion_active=analysis["has_breach"],
-        intrusion_zone=analysis["intrusions"][0]["zone_id"] if analysis["intrusions"] else "ZONE-01-CONCEPT"
-    )
-    
-    # Draw detected bounding boxes
-    for det in analysis["detections"]:
-        x, y, w, h = det["x"], det["y"], det["w"], det["h"]
-        if det["is_unauthorized"]:
-            color = (0, 0, 240) # Bright red
-            cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
-            cv2.rectangle(frame, (x, y - 22), (x + w, y), color, -1)
-            cv2.putText(frame, f"{det['label']} {int(det['confidence']*100)}%", (x + 4, y - 6),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1)
-        else:
-            color = (0, 220, 80) # Green
-            cv2.rectangle(frame, (x, y), (x + w, y + h), color, 1)
-            cv2.putText(frame, f"PERSON {int(det['confidence']*100)}%", (x + 2, y - 6),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1)
-
-    # Top banner with camera telemetry
-    cv2.rectangle(frame, (0, 0), (640, 26), (12, 16, 22), -1)
-    status_text = "STATUS: BREACH DETECTED" if analysis["has_breach"] else "STATUS: PERIMETER SECURE"
-    status_color = (0, 0, 255) if analysis["has_breach"] else (0, 220, 80)
-    cv2.putText(frame, "CAM-04 [SHOWROOM VEHICLE WEST] - 1080p 30fps", (10, 18),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 200, 220), 1)
-    cv2.putText(frame, status_text, (430, 18),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.42, status_color, 1)
-                
-    # Bottom HUD
-    cv2.rectangle(frame, (0, 456), (640, 480), (12, 16, 22), -1)
-    time_str = time.strftime("%Y-%m-%d %H:%M:%S")
-    cv2.putText(frame, f"{time_str} | THREAT SCORE: {analysis['anomaly_score']}", (10, 472),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.4, (160, 180, 200), 1)
-    cv2.putText(frame, "YOLOv8 ZONE ENGINE", (490, 472),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 220, 255), 1)
-
-    ret, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return buffer.tobytes() if ret else b""
+    if _last_frame is not None and analysis.get("status") in ("ALERT", "NORMAL"):
+        frame = annotate(_last_frame, analysis)
+    else:
+        frame = placeholder_frame(analysis.get("error") or analysis["status"])
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return buf.tobytes() if ok else b""
