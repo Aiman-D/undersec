@@ -99,46 +99,71 @@ def generate_url_dataset():
     cols = ["len_url", "len_host", "count_digits", "subdomains", "has_ip", "non_alnum", "path_entropy", "is_phishing"]
     return pd.DataFrame(data, columns=cols)
 
-def train_phishing_xgboost():
-    print("Generating URL feature dataset for XGBoost training...")
-    df = generate_url_dataset()
-    
-    feature_cols = ["len_url", "len_host", "count_digits", "subdomains", "has_ip", "non_alnum", "path_entropy"]
-    X = df[feature_cols]
-    y = df["is_phishing"]
-    
-    print(f"Training XGBoost on {len(df)} URL samples with 7 heuristic features...")
+FEATURE_COLS = ["len_url", "len_host", "count_digits", "subdomains", "has_ip", "non_alnum", "path_entropy"]
+
+
+def load_labeled_csv(path: str) -> pd.DataFrame:
+    """Load a public labelled URL dataset.
+
+    Accepts either ``url,label`` with label in {0,1} or Kaggle's *Malicious URLs* format
+    (``url,type`` with type in benign/phishing/defacement/malware). Non-benign = 1.
+    """
+    raw = pd.read_csv(path)
+    if "label" in raw.columns:
+        y = raw["label"].astype(int)
+    elif "type" in raw.columns:
+        y = (raw["type"].str.lower() != "benign").astype(int)
+    else:
+        raise ValueError("CSV needs a 'url' column plus 'label' (0/1) or 'type' (benign/phishing/...)")
+    feats = raw["url"].astype(str).map(extract_features).tolist()
+    df = pd.DataFrame(feats, columns=FEATURE_COLS)
+    df["is_phishing"] = y.values
+    return df
+
+
+def train_phishing_xgboost(dataset: str | None = None, test_size: float = 0.2):
+    from sklearn.metrics import classification_report, roc_auc_score
+    from sklearn.model_selection import train_test_split
+
+    if dataset:
+        print(f"Loading labelled URLs from {dataset} ...")
+        df = load_labeled_csv(dataset)
+    else:
+        print("No --dataset given: using the small built-in seed set (fine for a demo, not for real metrics).")
+        df = generate_url_dataset()
+
+    X, y = df[FEATURE_COLS], df["is_phishing"]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, stratify=y, random_state=42)
+
+    print(f"Training XGBoost on {len(X_train)} URLs, evaluating on {len(X_test)} held-out URLs...")
     model = XGBClassifier(
-        n_estimators=120,
-        max_depth=4,
+        n_estimators=300 if dataset else 120,
+        max_depth=6 if dataset else 4,
         learning_rate=0.08,
         subsample=0.85,
         colsample_bytree=0.85,
         random_state=42,
-        eval_metric="logloss"
+        eval_metric="logloss",
     )
+    model.fit(X_train, y_train)
+
+    proba = model.predict_proba(X_test)[:, 1]
+    print("\n--- Held-out evaluation ---")
+    print(classification_report(y_test, (proba > 0.5).astype(int), target_names=["legit", "phishing"], digits=3))
+    print(f"ROC-AUC: {roc_auc_score(y_test, proba):.3f}")
+
+    # Refit on everything for the shipped model
     model.fit(X, y)
-    
-    # Save model
-    backend_dir = os.path.dirname(os.path.abspath(__file__))
-    model_path = os.path.join(backend_dir, "xgboost_phishing.pkl")
+    model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xgboost_phishing.pkl")
     joblib.dump(model, model_path)
-    print(f"XGBoost Phishing model successfully trained and saved to: {model_path}")
-    
-    # Test on test cases
-    test_urls = [
-        ("https://panasonic.com/global", 0),
-        ("http://192.168.1.100/panasonic/login.php", 1),
-        ("http://secure-login.panasonic-update.xyz/verify", 1),
-        ("https://github.com/Aiman-D/undersec", 0),
-    ]
-    print("\n--- Model Validation Tests ---")
-    for u, expected in test_urls:
-        feats = np.array(extract_features(u)).reshape(1, -1)
-        prob = model.predict_proba(feats)[0][1]
-        pred = int(prob > 0.5)
-        status = "PASS" if pred == expected else "FAIL"
-        print(f"[{status}] URL: {u} -> P(phish)={prob:.4f} (Expected: {expected})")
+    print(f"Saved model to {model_path}")
+
 
 if __name__ == "__main__":
-    train_phishing_xgboost()
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Train the 7-feature XGBoost phishing URL classifier.")
+    ap.add_argument("--dataset", help="CSV of labelled URLs (url,label or url,type)")
+    ap.add_argument("--test-size", type=float, default=0.2)
+    args = ap.parse_args()
+    train_phishing_xgboost(args.dataset, args.test_size)

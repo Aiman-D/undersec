@@ -1,11 +1,10 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { ShieldAlert, Zap, CheckCircle } from 'lucide-react';
-import { getCCTVFeed, triggerCCTVIntrusion, clearCCTVIntrusion, CCTV_FRAME_URL } from '../api/client';
+import { getCCTVFeed, CCTV_FRAME_URL } from '../api/client';
 
 const CCTV = () => {
     const [feed, setFeed] = useState(null);
     const [alerts, setAlerts] = useState([]);
-    const [loading, setLoading] = useState(false);
     const [refreshNonce, setRefreshNonce] = useState(Date.now());
 
     const fetchFeed = useCallback(async () => {
@@ -34,30 +33,6 @@ const CCTV = () => {
         const id = setInterval(fetchFeed, 1000); // 1 FPS polling
         return () => clearInterval(id);
     }, [fetchFeed]);
-
-    const handleTrigger = async (zoneId) => {
-        setLoading(true);
-        try {
-            await triggerCCTVIntrusion(zoneId, 12.0);
-            await fetchFeed();
-        } catch (err) {
-            console.error(err);
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const handleClear = async () => {
-        setLoading(true);
-        try {
-            await clearCCTVIntrusion();
-            await fetchFeed();
-        } catch (err) {
-            console.error(err);
-        } finally {
-            setLoading(false);
-        }
-    };
 
     const hasBreach = feed?.has_breach || feed?.status === 'ALERT';
 
@@ -107,46 +82,20 @@ const CCTV = () => {
                 </div>
             </div>
 
-            {/* Quick Trigger Bar */}
-            <div className="card" style={{ padding: '12px 18px', marginBottom: 20, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            {/* Video Source Status */}
+            <div className="card" style={{ padding: '12px 18px', marginBottom: 20, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <Zap size={15} color="var(--accent-yellow)" />
-                    <span style={{ fontSize: 12, fontWeight: 600, color: '#fff' }}>Simulate Zone Intrusion:</span>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: '#fff' }}>Source:</span>
+                    <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontFamily: 'monospace' }}>
+                        {feed?.source || 'not configured (set CCTV_SOURCE)'}
+                    </span>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                        onClick={() => handleTrigger('ZONE-01-CONCEPT')}
-                        disabled={loading}
-                        style={{
-                            background: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.4)',
-                            color: 'var(--accent-red)', padding: '6px 12px', borderRadius: 6,
-                            fontSize: 11, fontWeight: 600, cursor: 'pointer'
-                        }}
-                    >
-                        Concept Vehicle Stage Breach
-                    </button>
-                    <button
-                        onClick={() => handleTrigger('ZONE-02-PROXY-CORE')}
-                        disabled={loading}
-                        style={{
-                            background: 'rgba(245, 158, 11, 0.15)', border: '1px solid rgba(245, 158, 11, 0.4)',
-                            color: 'var(--accent-yellow)', padding: '6px 12px', borderRadius: 6,
-                            fontSize: 11, fontWeight: 600, cursor: 'pointer'
-                        }}
-                    >
-                        DB Proxy Cabinet Enclosure Breach
-                    </button>
-                    <button
-                        onClick={handleClear}
-                        disabled={loading}
-                        style={{
-                            background: 'var(--bg-elevated)', border: '1px solid var(--border)',
-                            color: 'var(--text-secondary)', padding: '6px 12px', borderRadius: 6,
-                            fontSize: 11, fontWeight: 500, cursor: 'pointer'
-                        }}
-                    >
-                        Clear Intrusion
-                    </button>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {feed?.status}
+                    {feed?.frame_age_s != null && ` · frame age ${feed.frame_age_s}s`}
+                    {feed?.detections && ` · ${feed.detections.length} people`}
+                    {feed?.error && <span style={{ color: 'var(--accent-yellow)' }}> · {feed.error}</span>}
                 </div>
             </div>
 

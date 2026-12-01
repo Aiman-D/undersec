@@ -12,16 +12,13 @@ import {
 } from 'lucide-react';
 import { 
     getShowroomFleet, 
-    getShowroomDisplay, 
-    injectShowroomFault, 
-    clearAllShowroomFaults 
+    getShowroomDisplay 
 } from '../api/client';
 
 const SystemHealth = () => {
     const [fleet, setFleet] = useState(null);
     const [selectedId, setSelectedId] = useState('PAN-CFG-01');
     const [selectedDetail, setSelectedDetail] = useState(null);
-    const [injecting, setInjecting] = useState(false);
 
     const fetchFleetData = useCallback(async () => {
         try {
@@ -41,30 +38,6 @@ const SystemHealth = () => {
         const id = setInterval(fetchFleetData, 2500);
         return () => clearInterval(id);
     }, [fetchFleetData]);
-
-    const handleInjectFault = async (faultType) => {
-        setInjecting(true);
-        try {
-            await injectShowroomFault(selectedId, faultType, 20.0);
-            await fetchFleetData();
-        } catch (err) {
-            console.error(err);
-        } finally {
-            setInjecting(false);
-        }
-    };
-
-    const handleClearFaults = async () => {
-        setInjecting(true);
-        try {
-            await clearAllShowroomFaults();
-            await fetchFleetData();
-        } catch (err) {
-            console.error(err);
-        } finally {
-            setInjecting(false);
-        }
-    };
 
     const currentDisplay = fleet?.displays?.find(d => d.id === selectedId) || fleet?.displays?.[0];
 
@@ -92,17 +65,6 @@ const SystemHealth = () => {
                     </p>
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                        onClick={handleClearFaults}
-                        disabled={injecting}
-                        style={{
-                            background: 'var(--bg-elevated)', border: '1px solid var(--border)',
-                            borderRadius: 'var(--radius-sm)', color: 'var(--text-secondary)',
-                            fontSize: 12, fontWeight: 500, padding: '8px 14px', cursor: 'pointer'
-                        }}
-                    >
-                        Restore Optimal State
-                    </button>
                     <button
                         onClick={fetchFleetData}
                         style={{
@@ -220,26 +182,26 @@ const SystemHealth = () => {
                             <div className="disp-metrics-grid">
                                 <div className="disp-metric-item">
                                     <span className="disp-metric-label">3D FPS</span>
-                                    <span className="disp-metric-val" style={{ color: disp.diagnostics.fps < 30 ? 'var(--accent-red)' : 'var(--text-primary)' }}>
-                                        {disp.diagnostics.fps} FPS
+                                    <span className="disp-metric-val" style={{ color: disp.diagnostics.fps != null && disp.diagnostics.fps < 30 ? 'var(--accent-red)' : 'var(--text-primary)' }}>
+                                        {disp.diagnostics.fps ?? '—'} FPS
                                     </span>
                                 </div>
                                 <div className="disp-metric-item">
                                     <span className="disp-metric-label">GPU Temp</span>
                                     <span className="disp-metric-val" style={{ color: disp.diagnostics.gpu_temp_c > 80 ? 'var(--accent-red)' : 'var(--text-primary)' }}>
-                                        {disp.diagnostics.gpu_temp_c} °C
+                                        {disp.diagnostics.gpu_temp_c ?? '—'} °C
                                     </span>
                                 </div>
                                 <div className="disp-metric-item">
                                     <span className="disp-metric-label">Panel Backlight</span>
                                     <span className="disp-metric-val">
-                                        {disp.diagnostics.panel_temp_c} °C
+                                        {disp.diagnostics.panel_temp_c ?? '—'} °C
                                     </span>
                                 </div>
                                 <div className="disp-metric-item">
                                     <span className="disp-metric-label">Touch Latency</span>
                                     <span className="disp-metric-val" style={{ color: disp.diagnostics.touch_latency_ms > 40 ? 'var(--accent-yellow)' : 'var(--text-primary)' }}>
-                                        {disp.diagnostics.touch_latency_ms} ms
+                                        {disp.diagnostics.touch_latency_ms ?? '—'} ms
                                     </span>
                                 </div>
                             </div>
@@ -298,71 +260,32 @@ const SystemHealth = () => {
                         </ResponsiveContainer>
                     </div>
 
-                    {/* Diagnostic Fault Injection Sandbox */}
+                    {/* Device Diagnostics */}
                     <div className="card" style={{ display: 'flex', flexDirection: 'column' }}>
                         <div className="card-header" style={{ paddingBottom: 10 }}>
                             <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                                 <Flame size={15} color="var(--accent-yellow)" />
-                                Fault Injection Sandbox
+                                Device Diagnostics
                             </div>
                         </div>
-
-                        <p style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 14 }}>
-                            Inject realistic showroom hardware anomalies into <b>{currentDisplay.id}</b> to test real-time alert dispatch and Ollama incident correlation.
+                        <p style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 10 }}>
+                            Reported by <code>agents/kiosk_agent.py</code> on <b>{currentDisplay.id}</b>.
+                            Anomaly score {currentDisplay.anomaly_score} (largest z-score vs this display's own baseline).
                         </p>
-
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
-                            <button
-                                onClick={() => handleInjectFault('gpu_thermal')}
-                                disabled={injecting}
-                                style={{
-                                    background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)',
-                                    color: '#f87171', padding: '8px 12px', borderRadius: 6, fontSize: 12,
-                                    fontWeight: 600, cursor: 'pointer', textAlign: 'left', display: 'flex', justifyContent: 'space-between'
-                                }}
-                            >
-                                <span>🔥 GPU Thermal Surge (92°C)</span>
-                                <span style={{ fontSize: 10, opacity: 0.8 }}>Overheat</span>
-                            </button>
-
-                            <button
-                                onClick={() => handleInjectFault('touch_lag')}
-                                disabled={injecting}
-                                style={{
-                                    background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)',
-                                    color: '#fbbf24', padding: '8px 12px', borderRadius: 6, fontSize: 12,
-                                    fontWeight: 600, cursor: 'pointer', textAlign: 'left', display: 'flex', justifyContent: 'space-between'
-                                }}
-                            >
-                                <span>👆 Touch Digitizer Lag (84ms)</span>
-                                <span style={{ fontSize: 10, opacity: 0.8 }}>Latency</span>
-                            </button>
-
-                            <button
-                                onClick={() => handleInjectFault('chassis_tamper')}
-                                disabled={injecting}
-                                style={{
-                                    background: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.5)',
-                                    color: '#ef4444', padding: '8px 12px', borderRadius: 6, fontSize: 12,
-                                    fontWeight: 700, cursor: 'pointer', textAlign: 'left', display: 'flex', justifyContent: 'space-between'
-                                }}
-                            >
-                                <span>⚠️ Chassis Tamper Alert</span>
-                                <span style={{ fontSize: 10, opacity: 0.8 }}>Physical</span>
-                            </button>
-
-                            <button
-                                onClick={() => handleInjectFault('frame_drop')}
-                                disabled={injecting}
-                                style={{
-                                    background: 'rgba(139, 92, 246, 0.1)', border: '1px solid rgba(139, 92, 246, 0.3)',
-                                    color: '#c4b5fd', padding: '8px 12px', borderRadius: 6, fontSize: 12,
-                                    fontWeight: 600, cursor: 'pointer', textAlign: 'left', display: 'flex', justifyContent: 'space-between'
-                                }}
-                            >
-                                <span>📉 3D Configurator Frame Crash</span>
-                                <span style={{ fontSize: 10, opacity: 0.8 }}>12 FPS</span>
-                            </button>
+                        {(currentDisplay.fault_reasons || []).map((r, i) => (
+                            <div key={i} style={{ fontSize: 11, color: 'var(--accent-yellow)', marginBottom: 6 }}>{r}</div>
+                        ))}
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '4px 12px', fontSize: 12, marginTop: 6 }}>
+                            {Object.entries(currentDisplay.diagnostics || {})
+                                .filter(([, v]) => v !== null && v !== undefined)
+                                .map(([k, v]) => (
+                                    <React.Fragment key={k}>
+                                        <span style={{ color: 'var(--text-secondary)' }}>{k}</span>
+                                        <span style={{ color: '#fff', fontFamily: 'monospace' }}>
+                                            {String(v)}{currentDisplay.zscores?.[k] !== undefined ? `  (z=${currentDisplay.zscores[k]})` : ''}
+                                        </span>
+                                    </React.Fragment>
+                                ))}
                         </div>
                     </div>
                 </div>

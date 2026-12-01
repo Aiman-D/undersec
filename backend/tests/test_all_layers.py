@@ -7,19 +7,15 @@ from app.db.database import init_db
 from app.core.feature_extractor import extract_features, features_to_vector
 from app.ml.predictor import predict_query_risk
 from app.ml.phishing_model import extract_features as extract_phish_features, predict_phishing_risk
-from app.ml.showroom_telemetry import (
-    get_showroom_fleet_telemetry,
-    get_display_detail,
-    inject_display_fault,
-    clear_display_fault,
-    clear_all_display_faults
-)
+from app.core.sql_guard import inspect_query
+from app.ml import showroom_telemetry
+from app.ml.showroom_telemetry import get_showroom_fleet_telemetry, get_display_detail, ingest
 from app.ml.cctv_engine import (
     analyze_cctv_frame,
+    analyze_detections,
     get_annotated_jpeg_frame,
-    trigger_cctv_intrusion,
-    clear_cctv_intrusion,
-    SHOWROOM_ZONES
+    threat_score,
+    SHOWROOM_ZONES,
 )
 from app.genai.explainer import generate_explanation, summarize_incidents_with_ollama
 
@@ -60,75 +56,138 @@ def test_api_query_blocking():
     data = response.json()
     assert data["status"] == "BLOCKED"
     assert data["risk_level"] == "HIGH RISK"
+    assert any(f["rule"] == "union_exfiltration" for f in data["findings"])
 
-# ----------------- LAYER 2: Panasonic Showroom Hardware Telemetry -----------------
 
-def test_showroom_fleet_telemetry():
-    clear_all_display_faults()
+def test_inspection_is_deterministic():
+    q = "SELECT id, model_name FROM vehicles WHERE status = 'available' LIMIT 10"
+    a, b = inspect_query(q, "app", now=0), inspect_query(q, "app", now=0)
+    assert a.score == b.score and a.status == b.status
+
+
+@pytest.mark.parametrize(
+    "query,rule",
+    [
+        ("SELECT * FROM users WHERE id = 1 OR 1=1", "tautology"),
+        ("SELECT * FROM users WHERE name = 'x' OR 'a'='a'", "tautology"),
+        ("SELECT * FROM vehicles; DROP TABLE orders", "stacked_queries"),
+        ("TRUNCATE TABLE telemetry_logs", "schema_destruction"),
+        ("DELETE FROM showroom_inventory", "unbounded_write"),
+        ("UPDATE users SET role = 'admin'", "unbounded_write"),
+    ],
+)
+def test_dpi_blocks_injection_patterns(query, rule):
+    v = inspect_query(query, "attacker")
+    assert v.status == "BLOCKED"
+    assert rule in {f.rule for f in v.findings}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT id, battery_pct, temp_c FROM telemetry_logs WHERE vin = 'JTDKN3DU' ORDER BY id DESC LIMIT 1",
+        "UPDATE devices SET status = 'online' WHERE id = 12",
+        "INSERT INTO telemetry_logs (temp_c, battery_pct) VALUES (24.5, 98)",
+        "SELECT * FROM showroom_inventory WHERE status = 'a' OR status = 'b'",
+    ],
+)
+def test_normal_application_queries_are_not_blocked(query):
+    assert inspect_query(query, "showroom_app").status != "BLOCKED"
+
+# ----------------- LAYER 2: Showroom display telemetry -----------------
+
+@pytest.fixture
+def clean_telemetry():
+    showroom_telemetry.reset()
+    yield
+    showroom_telemetry.reset()
+
+
+def test_unreported_displays_are_offline(clean_telemetry):
     fleet = get_showroom_fleet_telemetry()
     assert fleet["total_displays"] == 5
-    assert "displays" in fleet
-    assert len(fleet["displays"]) == 5
-    
-    # Check diagnostics keys
-    first = fleet["displays"][0]
-    assert "fps" in first["diagnostics"]
-    assert "gpu_temp_c" in first["diagnostics"]
-    assert "panel_temp_c" in first["diagnostics"]
-    assert "touch_latency_ms" in first["diagnostics"]
-    assert "chassis_tamper" in first["diagnostics"]
+    assert fleet["counts"]["offline"] == 5
+    assert all(d["diagnostics"]["fps"] is None for d in fleet["displays"])
 
-def test_showroom_fault_injection_and_recovery():
-    # Inject thermal throttling fault on PAN-CFG-01
-    inject_res = inject_display_fault("PAN-CFG-01", "gpu_thermal", 15.0)
-    assert inject_res["status"] == "fault_injected"
-    
-    detail = get_display_detail("PAN-CFG-01")
-    assert detail["telemetry"]["status"] in ["WARNING", "CRITICAL"]
-    assert detail["telemetry"]["diagnostics"]["gpu_temp_c"] > 85.0
-    
-    # Clear fault
-    clear_display_fault("PAN-CFG-01")
-    detail_cleared = get_display_detail("PAN-CFG-01")
-    assert detail_cleared["telemetry"]["diagnostics"]["gpu_temp_c"] < 80.0
 
-def test_api_showroom_fleet():
-    response = client.get("/api/health/showroom/fleet")
-    assert response.status_code == 200
-    data = response.json()
-    assert data["total_displays"] == 5
-    assert "fleet_health_score" in data
+def test_healthy_report_then_thermal_threshold(clean_telemetry):
+    rec = ingest("PAN-CFG-01", {"fps": 60, "gpu_temp_c": 65, "cpu_pct": 30})
+    assert rec["status"] == "HEALTHY"
+    rec = ingest("PAN-CFG-01", {"fps": 58, "gpu_temp_c": 91, "cpu_pct": 35})
+    assert rec["status"] == "CRITICAL"
+    assert any("GPU" in r for r in rec["fault_reasons"])
+
+
+@pytest.mark.parametrize(
+    "metrics,expected",
+    [
+        ({"signal_lock": False}, "CRITICAL"),
+        ({"chassis_tamper": "TRIPPED"}, "CRITICAL"),
+        ({"touch_latency_ms": 80}, "WARNING"),
+        ({"fps": 12}, "WARNING"),
+        ({"mem_pct": 95}, "WARNING"),
+    ],
+)
+def test_threshold_rules(clean_telemetry, metrics, expected):
+    assert ingest("PAN-CFG-02", metrics)["status"] == expected
+
+
+def test_statistical_anomaly_against_own_baseline(clean_telemetry):
+    t0 = 1_000_000.0
+    for i in range(20):
+        ingest("PAN-CFG-03", {"gpu_temp_c": 60 + (i % 3), "fps": 119 + (i % 2)}, now=t0 + i)
+    rec = ingest("PAN-CFG-03", {"gpu_temp_c": 74, "fps": 119}, now=t0 + 21)  # below 78 °C limit, but far off baseline
+    assert rec["status"] == "WARNING"
+    assert rec["anomaly_score"] > 60
+    assert "gpu_temp_c" in rec["zscores"]
+
+
+def test_api_telemetry_ingest_and_fleet(clean_telemetry):
+    res = client.post("/api/health/showroom/telemetry/PAN-CFG-04", json={"fps": 60, "gpu_temp_c": 55})
+    assert res.status_code == 200 and res.json()["status"] == "HEALTHY"
+    fleet = client.get("/api/health/showroom/fleet").json()
+    assert fleet["counts"]["healthy"] == 1
+    assert get_display_detail("PAN-CFG-04")["history"][-1]["fps"] == 60
 
 # ----------------- LAYER 3: YOLOv8 CCTV Zone-Intrusion Engine -----------------
 
 def test_cctv_zones_defined():
-    assert len(SHOWROOM_ZONES) >= 3
     zone_ids = [z["id"] for z in SHOWROOM_ZONES]
-    assert "ZONE-01-CONCEPT" in zone_ids
-    assert "ZONE-02-PROXY-CORE" in zone_ids
+    assert {"ZONE-01-CONCEPT", "ZONE-02-PROXY-CORE"} <= set(zone_ids)
+    assert all(0 <= c <= 1 for z in SHOWROOM_ZONES for c in z["coords"])
 
-def test_cctv_intrusion_detection_and_frame_gen():
-    trigger_cctv_intrusion("ZONE-01-CONCEPT", 10.0)
+
+def test_person_in_critical_zone_scores_by_confidence_and_dwell():
+    state = {}
+    person = {"x": 150, "y": 400, "w": 80, "h": 400, "confidence": 0.9}  # feet at (190, 800) -> ZONE-02
+    first = analyze_detections([person], 1000, 1000, now=100.0, state=state)
+    later = analyze_detections([person], 1000, 1000, now=110.0, state=state)
+    assert first["has_breach"] and first["intrusions"][0]["zone_id"] == "ZONE-02-PROXY-CORE"
+    assert first["anomaly_score"] == threat_score("CRITICAL", 0.9, 0)
+    assert later["anomaly_score"] == threat_score("CRITICAL", 0.9, 10) > first["anomaly_score"]
+
+
+def test_person_in_public_zone_is_not_a_breach():
+    visitor = {"x": 150, "y": 100, "w": 50, "h": 150, "confidence": 0.8}  # feet in ZONE-03 (INFO)
+    r = analyze_detections([visitor], 1000, 1000, now=1.0, state={})
+    assert not r["has_breach"] and r["anomaly_score"] == 0
+
+
+def test_no_source_configured_reports_status():
     analysis = analyze_cctv_frame()
-    assert analysis["has_breach"] is True
-    assert analysis["status"] == "ALERT"
-    assert analysis["anomaly_score"] > 70.0
-    
-    # Check JPEG frame generation
+    assert analysis["status"] in ("NO_SOURCE", "MODEL_UNAVAILABLE", "CONNECTING", "NORMAL", "ALERT")
     jpeg = get_annotated_jpeg_frame()
-    assert len(jpeg) > 1000
-    assert jpeg[:2] == b'\xff\xd8' # Valid JPEG magic bytes
+    assert jpeg[:2] == b"\xff\xd8"
 
-    clear_cctv_intrusion()
 
 def test_api_cctv_endpoints():
     res_feed = client.get("/api/cctv/feed")
     assert res_feed.status_code == 200
     assert "detections" in res_feed.json()
-
     res_frame = client.get("/api/cctv/frame")
     assert res_frame.status_code == 200
     assert res_frame.headers["content-type"] == "image/jpeg"
+    assert client.post("/api/cctv/analyze", content=b"not an image").status_code == 400
 
 # ----------------- LAYER 4: Real-Time XGBoost Phishing Detector -----------------
 
@@ -186,16 +245,6 @@ def test_api_overview_and_incidents():
     res_summary = client.get("/api/incidents/summary")
     assert res_summary.status_code == 200
     assert "summary" in res_summary.json()
-
-def test_showroom_all_fault_types():
-    fault_types = ["gpu_thermal", "touch_lag", "chassis_tamper", "frame_drop", "signal_loss"]
-    for ft in fault_types:
-        inject_res = inject_display_fault("PAN-CFG-02", ft, 10.0)
-        assert inject_res["status"] == "fault_injected"
-        detail = get_display_detail("PAN-CFG-02")
-        assert detail["telemetry"]["status"] in ["WARNING", "CRITICAL"]
-        assert len(detail["telemetry"]["fault_reasons"]) > 0
-        clear_display_fault("PAN-CFG-02")
 
 def test_api_custom_incidents_summarize():
     custom = [

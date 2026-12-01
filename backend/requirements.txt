@@ -9,7 +9,7 @@ python-dotenv==1.0.0
 requests==2.31.0
 psutil==5.9.6
 xgboost==2.0.2
-ultralytics==8.0.222
+ultralytics>=8.3.75  # handles torch>=2.6 weights_only loading
 opencv-python-headless==4.8.1.78
 joblib
 sqlparse

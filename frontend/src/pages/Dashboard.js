@@ -14,7 +14,6 @@ import {
     getIncidentSummary, 
     summarizeCustomIncidents, 
     getActivity, 
-    triggerCCTVIntrusion,
     CCTV_FRAME_URL 
 } from '../api/client';
 
@@ -72,15 +71,6 @@ const Dashboard = () => {
             console.error(err);
         } finally {
             setSummarizing(false);
-        }
-    };
-
-    const handleTriggerCCTVDemo = async () => {
-        try {
-            await triggerCCTVIntrusion('ZONE-01-CONCEPT', 10.0);
-            fetchData();
-        } catch (err) {
-            console.error(err);
         }
     };
 
@@ -220,13 +210,13 @@ const Dashboard = () => {
                     </span>
                     <div className="layer-card-title">Vehicle Configurator Displays</div>
                     <div className="layer-card-desc">
-                        Real-time hardware health telemetry across 5 interactive vehicle-configurator displays (FPS, GPU/panel thermal, touch latency).
+                        Hardware telemetry reported by kiosk agents on each configurator display (GPU/CPU thermals, FPS, touch latency) with per-device anomaly scoring.
                     </div>
                     <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
                         <div>
-                            <div className="layer-card-metric text-green">{l2?.fleet_health_score ?? 100}% Health</div>
+                            <div className="layer-card-metric text-green">{l2?.fleet_health_score ?? '—'}% Health</div>
                             <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                                {l2?.counts?.healthy ?? 5} Healthy · {l2?.averages?.avg_fps ?? 60} avg FPS
+                                {l2?.counts?.healthy ?? 0} Healthy · {l2?.counts?.offline ?? 0} Offline · {l2?.averages?.avg_fps ?? '—'} avg FPS
                             </div>
                         </div>
                         <Link to="/health" style={{ color: 'var(--accent-green)', display: 'flex', alignItems: 'center' }}>
@@ -327,7 +317,7 @@ const Dashboard = () => {
                         <div className="empty-state">
                             <div className="empty-state-icon"><Database size={20} /></div>
                             <div className="empty-state-title">Awaiting Gateway Traffic</div>
-                            <div className="empty-state-sub">Run demo_runner.py to simulate live enterprise queries</div>
+                            <div className="empty-state-sub">Point your app at the proxy (port 6432) or send queries from the Query Tester</div>
                         </div>
                     )}
                 </div>
@@ -369,22 +359,6 @@ const Dashboard = () => {
                     </div>
 
                     <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
-                        <button
-                            onClick={handleTriggerCCTVDemo}
-                            style={{
-                                flex: 1,
-                                background: 'rgba(239, 68, 68, 0.15)',
-                                border: '1px solid rgba(239, 68, 68, 0.4)',
-                                color: 'var(--accent-red)',
-                                padding: '6px 10px',
-                                borderRadius: 6,
-                                fontSize: 11,
-                                fontWeight: 600,
-                                cursor: 'pointer'
-                            }}
-                        >
-                            Simulate Zone Breach
-                        </button>
                         <Link
                             to="/cctv"
                             style={{
